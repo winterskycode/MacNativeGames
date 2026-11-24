@@ -41,6 +41,8 @@
 #include <mach/mach.h>
 #include <TargetConditionals.h>
 #include <unistd.h>
+#include <stdarg.h>
+#include <pthread.h>
 #if TARGET_OS_OSX
 #define DM_MEM_CAP_DEFAULT_GB 24
 #else
@@ -3286,14 +3288,33 @@ static pthread_mutex_t g_sync_replay_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static pthread_mutex_t g_frz_ex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 void mtl_take_submit_thread(void);   // nvn_mtl.m
 static int async_replay(void);
+/* TOTK_STALL_SAMPLE_MS (diagnostic, nvn_queue_order.inc qo_stall_sampler): who holds the section, so a replay that
+   waits for it is sampled together with the holder. Written only by the holder, under the lock.
+   TOTK_REPLAY_PROFILE_MS (qo_prof_sampler) samples the holder through the same record. */
+static int replay_owner_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_STALL_SAMPLE_MS"), *p = getenv("TOTK_REPLAY_PROFILE_MS"); v = (e && atoi(e) > 0) || (p && atoi(p) > 0); } return v; }
+static pthread_t g_rep_owner_th; static _Atomic mach_port_t g_rep_owner_port; static int g_rep_depth; static _Atomic uint64_t g_rep_since;
+static void replay_owner_in(void) { if (replay_owner_on() && g_rep_depth++ == 0) { g_rep_owner_th = pthread_self(); atomic_store(&g_rep_owner_port, pthread_mach_thread_np(pthread_self())); atomic_store(&g_rep_since, now_ns()); } }
+static void replay_owner_out(void) { if (replay_owner_on() && --g_rep_depth == 0) { atomic_store(&g_rep_since, 0); atomic_store(&g_rep_owner_port, 0); } }
 static void replay_enter(void) {
     if (async_replay()) { x_drain(); { NVN_BLOCKING(); pthread_mutex_lock(&g_frz_ex); } return; }
     { NVN_BLOCKING(); pthread_mutex_lock(&g_sync_replay_mu); }
+    replay_owner_in();
     mtl_take_submit_thread();
 }
-static void replay_leave(void) { if (async_replay()) pthread_mutex_unlock(&g_frz_ex); else pthread_mutex_unlock(&g_sync_replay_mu); }
+static void replay_leave(void) { if (async_replay()) pthread_mutex_unlock(&g_frz_ex); else { replay_owner_out(); pthread_mutex_unlock(&g_sync_replay_mu); } }
 void nvn_replay_enter(void) { replay_enter(); }   // for the graphics layer (memory-pool write-back)
 void nvn_replay_leave(void) { replay_leave(); }
+/* Idle residency maintenance must not race a replay or steal its upload owner.
+   The optional translation-thread mode owns a different queue; let that mode
+   keep submission-driven collection until it has an equivalent barrier. */
+int nvn_replay_idle_try(void) {
+    if (async_replay()) return -1;
+    int got = pthread_mutex_trylock(&g_sync_replay_mu) == 0;
+    if (got) replay_owner_in();
+    return got;
+}
+void nvn_replay_idle_leave(void) { replay_owner_out(); pthread_mutex_unlock(&g_sync_replay_mu); }
+
 static _Thread_local int t_on_x_thread;   // set on the translation thread: x_drain there would wait for itself
 /* the translation thread's CPU time so far, updated after each job (the backend's fill controller reads its load) */
 static _Atomic uint64_t g_x_cpu_ns;
@@ -3693,6 +3714,10 @@ static int g_paced_hz;   // the display-following rate, used instead of the unca
    pre-rendered movie, which advances one movie frame per game frame). The game is then paced exactly as in the 30+30
    mode, without the interpolation. Weak: Tears of the Kingdom has none. */
 __attribute__((weak)) int runtime_game_fps_limit(void) { return 0; }
+/* A rate a cutscene is held at whatever the settings (frame lock, uncapped, interpolation): Ocarina of Time holds 60 while
+   one of its movies plays (runtime/ns2_codec.c; user 2026-11-17: "过场动画 锁帧60，和设置无关"). The interpolation is off
+   for those frames too (totk_mfx.m). Weak: 0, nothing held, in every other game. */
+__attribute__((weak)) int runtime_cutscene_fps(void) { return 0; }
 /* TOTK_PHONE_FPS=30: the phone holds 30 fps the same way, presenting every second refresh of its 60 Hz screen, frame
    step and present interval agreeing (lowering the uncapped clock to 30 Hz instead left the game's interval in 60 Hz
    units: it raised it to 3 and the title ran at about 10 fps). The default is the screen's rate, at most 60 on an iPhone
@@ -3722,9 +3747,11 @@ void nvn_fps_lock_set(int fps) {
     if (atomic_exchange(&g_fps_lock, fps) != fps) { if (fps) LOG("[nvn] 锁帧：%d 帧", fps); else LOG("[nvn] 锁帧：关"); }
 }
 int nvn_fps_lock(void) { return atomic_load(&g_fps_lock); }
-/* The rate the game is held at now (0: not held): 30 for a movie or the phone's hold, then 30 / 40 / 50 / 60 for interpolation
-   30+30 / 40+40 / 50+50 / 60+60, else the frame lock. */
+/* The rate the game is held at now (0: not held): a cutscene's own rate first (runtime_cutscene_fps), then 30 for a movie or
+   the phone's hold, then 30 / 40 / 50 / 60 for interpolation 30+30 / 40+40 / 50+50 / 60+60, else the frame lock. */
 static int game_hold_fps(void) {
+    int cut = runtime_cutscene_fps();
+    if (cut > 0) return cut;
     if (runtime_game_fps_limit() == 30 || phone_holds_30()) return 30;
     int m = mfx_hold_fps(mfx_enabled());
     return m ? m : atomic_load(&g_fps_lock);
@@ -3771,6 +3798,9 @@ extern uint32_t mtl_present_qos(void);
 uint64_t g_frame_pub;
 static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // 取图里节拍等待 / 等出图队列归还的累计，出图时按帧记（一帧内可有多次取图） | Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
+/* nvn_pace_follow (after nxnative b010f2b8): a frame the display link paced restarts the beat at its present. TOTK_PACE_FOLLOW=0:
+   every present steps the beat by one period, as before (it ran ahead of real time while the link paced faster than the period). */
+static int pace_follow_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOTK_PACE_FOLLOW"); on = !(e && !strcmp(e, "0")); if (!on) LOG("[nvn] TOTK_PACE_FOLLOW=0: the beat steps by one period at every present, also for frames the display link paced"); } return on; }
 extern uint64_t g_t0_ns;   // 宿主进程起点（main.c；UIMSG 时间戳同基） | Host process start point (main.c; same base as the UIMSG timestamps)
 int overlay_open(void) __attribute__((weak));   /* Android in-game overlay: the game waits here while its menu is open */
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
@@ -3783,11 +3813,12 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     // 垂直同步阻塞在这里（真机 NVN：交换链里的贴图都在等显示时，等下一张被释放），不在出图里——游戏常持锁调出图
     // Vsync blocks here (real-device NVN: when all textures in the swapchain are waiting for display, wait for the next one to be released), not in present -- the game often calls present while holding a lock
     uint64_t at = *idx < 4 ? o->avail[*idx] : 0, now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0;
+    o->follow = 0;   // 1 only where the display link paced this frame: present then restarts the beat at it (nvn_pace_follow); 0: the slot time paced it, as before
     if (!dm_detclock_enabled()) {   // 取图线程登记为时间约束线程（不再只在「来早了」时才登记：热态一直落后时也要声明） | Register the acquire thread as a time-constraint thread (no longer registered only when it "arrived early": it must also declare itself when it is constantly behind in the hot state)
         static uint64_t rt_period; uint64_t period = present_period(o);
         if (period && rt_period != period) { rt_period = period; set_time_constraint(period); }
         rt_comp_tick(period);
-        if (mtl_link_active() && !uncapped_now() && !mfx_own_clock()) { if (!mtl_link_wait_tick(period ? 2 * period : 33333333ull, present_ticks(o)) && wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
+        if (mtl_link_active() && !uncapped_now() && !mfx_own_clock()) { if (mtl_link_wait_tick(period ? 2 * period : 33333333ull, present_ticks(o))) o->follow = pace_follow_on(); else if (wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
         else if (wait) { sleep_until_ns(at); atomic_fetch_add_explicit(&g_cap_sleep_ns, wait, memory_order_relaxed); }
     } else {   // DM_DETCLOCK_PACE=1（画面闸门用）：客体时钟按帧走的同时，每帧墙钟不短于一个步长——帧数与游戏内时间确定，后台加载线程每帧至少有一个步长的墙钟可用； | DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
                // 机器满载时帧只会更慢、后台得到的墙钟只会更多，所以「消息后第 N 帧」截到的画面与负载无关
@@ -3837,6 +3868,27 @@ NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow
 // Frame boundary: on each present, print / write to disk the call count of each NVN function for this frame
 static uint64_t g_prev[NVN_NFUNC];
 static FILE *g_tsv;
+/* DM_NVN_TSV rows go to memory and a writer thread puts them in the file once a second (2026-11-17): written and flushed
+   on the presenting thread every frame, a busy external drive held presents for 75-268 ms ([present-steps] dump-frame),
+   about 30 times in a 4-minute OOT route, the measurement making the long frames it measured. */
+static char *g_tb; static size_t g_tb_n, g_tb_cap; static pthread_mutex_t g_tb_mu = PTHREAD_MUTEX_INITIALIZER;
+static void tsv_put(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void tsv_put(const char *fmt, ...) {
+    char row[256]; va_list ap; va_start(ap, fmt); int n = vsnprintf(row, sizeof row, fmt, ap); va_end(ap);
+    if (n <= 0) return; if ((size_t)n >= sizeof row) n = (int)sizeof row - 1;
+    pthread_mutex_lock(&g_tb_mu);
+    if (g_tb_n + (size_t)n > g_tb_cap) { size_t cap = g_tb_cap ? g_tb_cap * 2 : (1u << 20); while (cap < g_tb_n + (size_t)n) cap *= 2;
+        char *b = realloc(g_tb, cap); if (b) { g_tb = b; g_tb_cap = cap; } }
+    if (g_tb_n + (size_t)n <= g_tb_cap) { memcpy(g_tb + g_tb_n, row, (size_t)n); g_tb_n += (size_t)n; }
+    pthread_mutex_unlock(&g_tb_mu);
+}
+static void tsv_flush(void) {   // the writer thread and exit only
+    static pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&io);
+    pthread_mutex_lock(&g_tb_mu); char *b = g_tb; size_t n = g_tb_n; g_tb = NULL; g_tb_n = g_tb_cap = 0; pthread_mutex_unlock(&g_tb_mu);
+    if (b && n && g_tsv) { fwrite(b, 1, n, g_tsv); fflush(g_tsv); }
+    free(b); pthread_mutex_unlock(&io);
+}
+static void *tsv_writer(void *arg) { (void)arg; pthread_setname_np("frames-tsv"); for (;;) { sleep(1); tsv_flush(); } return NULL; }
 static void dump_frame(void) {
     static int inited, nframes = 3, calls = 1;
     if (!inited) {
@@ -3844,7 +3896,11 @@ static void dump_frame(void) {
         const char *e = getenv("DM_NVN_FRAMES"); if (e) nframes = atoi(e);
         const char *c = getenv("DM_NVN_TSV_CALLS"); if (c) calls = atoi(c);   // 0 = 只写 @ 计时行（真机拉文件有大小上限，调用计数行占约 2/3） | 0 = write only the @ timing rows (pulling files from a real device has a size limit, and the call-count rows take about 2/3)
         const char *t = getenv("DM_NVN_TSV"); if (t && !(g_tsv = fopen(t, "w"))) LOG("【红】打不开 %s", t);
-        if (g_tsv) fprintf(g_tsv, "# kind: nvn-per-frame  name 为 NVN 函数名时值 = 调用次数；@ 开头为计时埋点（ms / 个）\nframe\tname\tvalue\n");
+        if (g_tsv) {
+            fprintf(g_tsv, "# kind: nvn-per-frame  name 为 NVN 函数名时值 = 调用次数；@ 开头为计时埋点（ms / 个）\nframe\tname\tvalue\n"); fflush(g_tsv);
+            pthread_t th; if (!pthread_create(&th, NULL, tsv_writer, NULL)) pthread_detach(th);
+            atexit(tsv_flush);
+        }
     }
     uint64_t total = 0; unsigned nfn = 0;
     char line[8192]; size_t o = 0; line[0] = 0;
@@ -3853,10 +3909,9 @@ static void dump_frame(void) {
         g_prev[i] = c;
         if (!d) continue;
         total += d; nfn++;
-        if (g_tsv && calls) fprintf(g_tsv, "%llu\t%s\t%llu\n", g_frame, nvn_names[i], d);
+        if (g_tsv && calls) tsv_put("%llu\t%s\t%llu\n", g_frame, nvn_names[i], d);
         if (g_frame <= (uint64_t)nframes && o < sizeof line - 96) o += snprintf(line + o, sizeof line - o, " %s=%llu", nvn_names[i] + 3, d);
     }
-    if (g_tsv) fflush(g_tsv);
     if (g_frame <= (uint64_t)nframes) LOG("[nvn] %s %llu：%u 个函数 %llu 次调用 |%s", g_frame ? "帧" : "初始化", g_frame, nfn, total, line);
     else if (g_frame % 300 == 0) LOG("[nvn] 帧 %llu：%u 个函数 %llu 次调用", g_frame, nfn, total);
     g_frame++; g_frame_pub = g_frame; cs_dump();
@@ -3891,6 +3946,8 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // 缺省（Mac�
 #define LFN 16
 typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms; unsigned pso, lib, up, rup, draws, passes, views, variants, variants_pre, variants_bg, plain_draws; double variant_ms; int ls; } lf_rec;   // ls：这一帧出图时读取画面是否盖着 | ls: whether the loading screen was covering the picture when this frame was presented
 static lf_rec g_lf[LFN];
+#include "fps_overlay.h"   // hitch_info: every long frame on the corner panel (the graphics unit tests link without it: weak)
+extern void hitch_overlay_note(const hitch_info *h, uint64_t now_ns) __attribute__((weak));
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[长帧] %s", what); }   // 缺省（图形单测）；宿主 diag.c 的强定义补上场景上下文并写 perf.txt | Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
 extern void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern uint64_t mtl_upload_bytes(void); extern void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
 extern void mtl_wait_stats(uint64_t *plib_ns, uint64_t *pso_ns); extern void mtl_scan_stats(uint64_t *shader_ns, uint64_t *pso_ns);
@@ -3993,6 +4050,12 @@ static void tsummary(uint64_t frame) {
             LOG("[nvn] uniform 换副本 至帧 %llu：每帧更新 %.1f 次（内容未变跳过 %.1f 次），新副本 %.1f 个 / %.1f KB，提前写回 %.2f 次，开编码器后才发现重叠 %.2f 次，表满回退 %.2f 次", frame,
                 (v[0] - pr[0]) / nf, (v[6] - pr[6]) / nf, (v[1] - pr[1]) / nf, (v[2] - pr[2]) / nf / 1024, (v[3] - pr[3]) / nf, (v[4] - pr[4]) / nf, (v[5] - pr[5]) / nf); }
           memcpy(pr, v, sizeof pr); }
+        { static uint64_t pv[8]; uint64_t v[8]; void mtl_pend_overlay_stats(uint64_t[8]); mtl_pend_overlay_stats(v);   // nvn_mtl.m pend_overlay_x
+          if (pf && frame > pf) { double nf = (double)(frame - pf);
+            for (int t = 0; t < 2; t++) { const uint64_t *c = v + 4 * t, *p = pv + 4 * t; double calls = (double)(c[0] - p[0]);
+              LOG("[nvn] 待写叠加（%s）至帧 %llu：每帧 %.1f 次，每次扫描 %.1f 条、跳过已完成前缀 %.1f 条、应用 %.2f 条 | pending-write overlays (%s): per frame, scanned / completed prefix skipped / applied per call",
+                  t ? "拷贝例程" : "回放", frame, calls / nf, calls ? (c[1] - p[1]) / calls : 0, calls ? (c[2] - p[2]) / calls : 0, calls ? (c[3] - p[3]) / calls : 0, t ? "copy routine" : "replay"); } }
+          memcpy(pv, v, sizeof pv); }
         if (frame % 300 == 0) { unsigned wn = 0; uint32_t wq = dm_guest_work_qos(&wn); thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT; int okx = thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS;
             thread_time_constraint_policy_data_t tp; mach_msg_type_number_t tc = THREAD_TIME_CONSTRAINT_POLICY_COUNT; boolean_t def = 0; int rt_live = thread_policy_get(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tp, &tc, &def) == KERN_SUCCESS && !def;   // def = 1：实时策略没在生效（没设上 / 被撤） | def = 1: the real-time policy is not in effect (never set / revoked)
             LOG("[nvn] 线程策略：主线程 实时 计算 %.2f ms / 周期 %.2f ms，实时策略%s，当前优先级 %d（基础 %d，调度类 %d）；工作线程 %u 条 QoS %#x；出图 QoS %#x", g_rt_comp_ms, g_rt_period_ms, rt_live ? "在生效" : "未生效", okx ? xi.pth_curpri : -1, okx ? xi.pth_priority : -1, okx ? xi.pth_policy : -1, wn, wq, mtl_present_qos()); }
@@ -4012,7 +4075,7 @@ static int g_slow = -1;
 static int slow_on(void) { if (g_slow < 0) g_slow = getenv("DM_SLOWFRAME") != NULL; return g_slow; }
 static int frame_rec(void) { return g_tsv || slow_on(); }
 static void trow(uint64_t f, const char *name, double v) {
-    if (g_tsv) fprintf(g_tsv, "%llu\t%s\t%.3f\n", f, name, v);
+    if (g_tsv) tsv_put("%llu\t%s\t%.3f\n", f, name, v);
     if (slow_on()) { __typeof__(g_sr[0]) *r = &g_sr[f % SRN]; if (r->f != f) { r->f = f; r->n = 0; } if (r->n < 64) { r->k[r->n] = name; r->v[r->n++] = v; } }
 }
 static double srow(uint64_t f, const char *name, double dflt) {
@@ -4202,6 +4265,9 @@ static uint64_t present_period(const win_t *o) {
                                     mfx_hold_fps(m) ? (m == MFX_30 ? "30 帧（30+30）" : m == MFX_40 ? "40 帧（40+40）" : m == MFX_60 ? "60 帧（60+60）" : "50 帧（50+50）") :
                                     m == MFX_MAX ? (g_uncapped ? "补帧 不限帧：不限帧率，每帧补一帧" : "补帧 不限帧：按游戏的出图间隔，每帧补一帧") :
                                     g_uncapped ? "补帧关：不限帧率" : "补帧关：按游戏的出图间隔"); was = m; }
+    { static int cut_was; int cut = runtime_cutscene_fps();
+      mfx_cutscene(cut > 0);
+      if (cut != cut_was) { if (cut) LOG("[nvn] 过场影片：锁 %d 帧（不看锁帧、补帧设置）", cut); else LOG("[nvn] 过场影片结束：回到设置的帧率"); cut_was = cut; } }
     { int hold = game_hold_fps(); if (hold) return 1000000000ull / (uint64_t)hold; }   /* exactly the held rate, by display ticks or by our own clock */
     return hz > 0 ? (uint64_t)itv * 1000000000ull / (uint64_t)hz : 0;
 }
@@ -4210,7 +4276,7 @@ static uint64_t present_period(const win_t *o) {
    game's present interval unless that is ignored), else the game's interval at the display's rate. Game thread. */
 static void sr_frame(const win_t *o) {
     int hold = game_hold_fps(), src, cap = hold;
-    if (hold) src = runtime_game_fps_limit() == 30 ? SR_CAP_MOVIE : phone_holds_30() ? SR_CAP_PHONE : mfx_hold_fps(mfx_enabled()) ? SR_CAP_INTERP : SR_CAP_LOCK;
+    if (hold) src = runtime_cutscene_fps() > 0 || runtime_game_fps_limit() == 30 ? SR_CAP_MOVIE : phone_holds_30() ? SR_CAP_PHONE : mfx_hold_fps(mfx_enabled()) ? SR_CAP_INTERP : SR_CAP_LOCK;
     else if (!g_hz) src = SR_CAP_NONE;
     else if (g_display_mode) { src = SR_CAP_DISPLAY; cap = g_hz; }
     else if (uncapped_now()) { cap = g_hz; src = !dm_detclock_enabled() && uncapped_interval_on() ? SR_CAP_UNCAPPED : SR_CAP_UNCAPPED_INTERVAL; }
@@ -4306,8 +4372,29 @@ static void present_exec(win_t *o, int idx, double period, const int crop[4], ui
     if (idx >= 0 && idx < o->ntex && idx < 4) o->ticket[idx] = mtl_present(CTX(o->tex[idx]), period, (int *)crop);   // 只入队，立即返回 | enqueue only, return immediately
     if (frame) mtl_set_frame(frame);
 }
+/* [present-steps] (2026-11-17, OOT Castle Town: every 30 s one present call took 128 ms with nothing on its thread in the
+   timeline and outside nvn_ms): the clock at each step of nvnQueuePresentTexture; a call over 80 ms logs every step. */
+enum { PS_START, PS_FRAMESTEP, PS_MOVIE, PS_WORK, PS_WARM, PS_CFG, PS_PRESENT, PS_STATS, PS_LONG, PS_DUMP, PS_SUMMARY, PS_END, PS_N };
+static uint64_t g_ps[PS_N];
+static uint64_t g_ps_sub[3]; static int g_ps_path;   // inside "present": 1 queued behind the frame (qo_present), 2 drained then presented
+#define PSTEP(i) (g_ps[i] = now_ns())
+static void present_steps_report(uint64_t frame) {
+    if (g_ps[PS_END] - g_ps[PS_START] < 80000000ull) { g_ps_path = 0; return; }
+    if (g_ps_path == 1)
+        LOG("[present-steps] frame %llu present: queued behind the frame, qo_present %.1f ms", (unsigned long long)frame, (g_ps_sub[0] - g_ps[PS_CFG]) / 1e6);
+    else if (g_ps_path == 2)
+        LOG("[present-steps] frame %llu present: qo_present %.1f ms, qo_drain %.1f ms, present_exec %.1f ms", (unsigned long long)frame,
+            (g_ps_sub[0] - g_ps[PS_CFG]) / 1e6, (g_ps_sub[1] - g_ps_sub[0]) / 1e6, (g_ps_sub[2] - g_ps_sub[1]) / 1e6);
+    g_ps_path = 0;
+    static const char *const names[PS_N] = {"start", "frame-step", "movie", "work-tick", "warm-gate", "present-cfg", "present", "stats", "long-frame", "dump-frame", "summary", "end"};
+    char b[512]; size_t o = 0;
+    for (int i = 1; i < PS_N; i++)
+        if (g_ps[i] >= g_ps[i - 1]) o += (size_t)snprintf(b + o, sizeof b - o, " %s %.1f", names[i], (g_ps[i] - g_ps[i - 1]) / 1e6);
+    LOG("[present-steps] frame %llu present call %.1f ms:%s", (unsigned long long)frame, (g_ps[PS_END] - g_ps[PS_START]) / 1e6, b);
+}
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     NVN_BLOCKING();
+    PSTEP(PS_START);
     { uint32_t runtime_thread_current_handle(void); static uint32_t said; uint32_t me = runtime_thread_current_handle(); if (me != said) { said = me; LOG("[nvn] the game presents from guest thread %#x", me); } }
     qtrace("present", q, idx, 0); win_t *o = (win_t *)w; o->presents++;
     if (runtime_frametrace_event) runtime_frametrace_event(9);
@@ -4317,8 +4404,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         if (d && snprintf(path, sizeof path, "%s/stall", d) > 0 && (sf = fopen(path, "r"))) { int ms = 0; if (fscanf(sf, "%d", &ms) != 1) ms = 0; fclose(sf); unlink(path);
             LOG("[stall] present %llu sleeps %d ms", (unsigned long long)o->presents, ms); if (ms > 0 && ms < 10000) usleep((useconds_t)ms * 1000); } }
     if (runtime_frame_step_update) runtime_frame_step_update(now_ns());
+    PSTEP(PS_FRAMESTEP);
     if (movie_host_tick) movie_host_tick();
+    PSTEP(PS_MOVIE);
     game_work_tick(o->presents);
+    PSTEP(PS_WORK);
     static uint64_t prev_in, prev_out, prev_pass, prev_draw;
     // D2R installs g_nvn_loadscreen_up from its UI-message observer. The TOTK
     // native host has no such observer, so also recognize the first world frame
@@ -4342,8 +4432,10 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
           gate = 1; extern void mtl_note_world(void); mtl_note_world(); int ms = mtl_warm_wait(warm_limit_ms);
           if (ms) LOG("[nvn] 首次进局等管线预热 %d ms（本帧绘制 %llu）", ms, (unsigned long long)this_draws);
       } }
+    PSTEP(PS_WARM);
     present_cfg(o);
     uint64_t t0 = now_ns();
+    PSTEP(PS_CFG);
     gfx_enter();
     /* this frame's period on the fill slot clock, once: the backend's present gets it too (planned fill pictures) */
     uint64_t slotted = fill_slots(present_period(o), g_hz);
@@ -4353,11 +4445,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         j.frame = g_frame + 1;   // dump_frame below advances g_frame before mtl_set_frame
         uint64_t no = x_push(&j);
         if (idx >= 0 && idx < 4) { g_xp_win = o; g_xp_job[idx] = no; }
-    } else if (qo_present(q, o, idx, slotted / 1e9, o->crop, g_frame + 1)) g_qo_pdefer = 1;   // queued behind the frame (dump_frame below advances g_frame)
-    else { g_qo_pdefer = 0; qo_drain(q); replay_enter();
+    } else if (g_ps_path = 1, qo_present(q, o, idx, slotted / 1e9, o->crop, g_frame + 1)) { g_qo_pdefer = 1; g_ps_sub[0] = now_ns(); }   // queued behind the frame (dump_frame below advances g_frame)
+    else { g_ps_sub[0] = now_ns(); g_ps_path = 2; g_qo_pdefer = 0; qo_drain(q); g_ps_sub[1] = now_ns(); replay_enter();
         if (g_frz.state == FRZ_REC) { xjob j = {.kind = XJ_PRESENT, .win = o, .idx = idx, .period = present_period(o) / 1e9}; memcpy(j.crop, o->crop, sizeof j.crop); frz_record(&j); }
         present_exec(o, idx, present_period(o) / 1e9, o->crop, 0);
-        frz_after_present(); replay_leave(); }
+        frz_after_present(); replay_leave(); g_ps_sub[2] = now_ns(); }
     gfx_leave();
     { static int fin = -1; if (fin < 0) { { const char *e = getenv("TOTK_PRESENT_FINISH"); fin = e ? (atoi(e) >= 2 && atoi(e) <= 3 ? atoi(e) : 1) : 0; } if (fin) LOG("[nvn] TOTK_PRESENT_FINISH: each present waits until its frame has run on the GPU (diagnostic)"); }
       if (fin == 1) { if (async_replay() && idx >= 0 && idx < 4) x_wait_job(g_xp_job[idx]); void mtl_finish(void); mtl_finish(); }
@@ -4366,6 +4458,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
       /* TOTK_PRESENT_FINISH=3 (diagnostic): the game's CPU runs on, but the next submission's replay waits until this frame has run on the GPU */
       if (fin == 3) atomic_store(&g_pf3_fence, mtl_last_fence()); }
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
+    PSTEP(PS_PRESENT);
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     trow(f, "@present_guest_ticks", o->interval);
     trow(f, "@present_effective_ticks", present_ticks(o));
@@ -4418,6 +4511,13 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
           trow(f, "@rd_waits", (double)(rw_ - prw)); trow(f, "@rd_wait_ms", (rn_ - prn) / 1e6); prw = rw_; prn = rn_; }
         double up_ms = mtl_upload_ns_take() / 1e6; trow(f, "@upload_ms", up_ms);
         trow(f, "@upload_gpu_ms", mtl_upload_gpu_ns_take() / 1e6);
+        { static uint64_t pn, pr, pb, pns; uint64_t n_, r_, b_, ns_; void mtl_migrate_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *); mtl_migrate_stats(&n_, &r_, &b_, &ns_);   // alias heap growth migrations (nvn_stor_migrate.h)
+          trow(f, "@mig_n", (double)(n_ - pn)); trow(f, "@mig_rows", (double)(r_ - pr)); trow(f, "@mig_mb", (b_ - pb) / 1048576.0); trow(f, "@mig_ms", (ns_ - pns) / 1e6); pn = n_; pr = r_; pb = b_; pns = ns_; }
+        { static uint64_t prev[9]; uint64_t now_[9]; void mtl_pool_gen_stats(uint64_t out[9]); mtl_pool_gen_stats(now_);   // what a change of the pool set made the replay do again (nvn_mtl.m)
+          static const char *const names[9] = {"@pool_gen", "@pool_adds", "@cap_whole", "@cap_whole_mb", "@ids_full", "@gmem_builds", "@gmem_build_ms", "@cbc_miss", "@dpool_miss"};
+          for (int k = 0; k < 9; k++) { double d = (double)(now_[k] - prev[k]); trow(f, names[k], k == 3 ? d / 1048576.0 : k == 6 ? d / 1e6 : d); prev[k] = now_[k]; } }
+        { static uint64_t popen, popen_ns; uint64_t n_, ns_; void mtl_par_open_stats(uint64_t *, uint64_t *); mtl_par_open_stats(&n_, &ns_);   // pipeline archive files opened (totk_pipeline_archive.h)
+          trow(f, "@par_opens", (double)(n_ - popen)); trow(f, "@par_open_ms", (ns_ - popen_ns) / 1e6); popen = n_; popen_ns = ns_; }
         // 分账：本帧提交线程同步创建数 + 与 UIMSG 同一时钟的时刻（离线按读取画面区间把帧分成 前端 / 读取 / 局内）
         // Accounting: number of synchronous creations on the submit thread this frame + a timestamp on the same clock as UIMSG (offline, frames are split into front end / loading / in-run by the loading screen intervals)
         static uint64_t plib, ppso; uint64_t lib_, pso_; mtl_create_stats(&lib_, &pso_);
@@ -4458,9 +4558,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         plib = lib_; ppso = pso_;
         trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
         trow(f, "@drawable_ms", mtl_drawable_ns_take() / 1e6);
+        trow(f, "@scan_ms", mtl_shader_scan_ns_take() / 1e6);   // shader loads' scans of the MSL text (nvn_mtl.m shader_load_mode)
         trow(f, "@sub_wall_ms", atomic_exchange(&g_sub_wall_ns, 0) / 1e6); trow(f, "@sub_cpu_ms", atomic_exchange(&g_sub_cpu_ns, 0) / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0;
+    PSTEP(PS_STATS);
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // 长帧日志（缺省开，DM_LONGFRAME=0 关）：整帧 > 20 ms 或 GPU > 16.7 ms、且明显高于近况，才打一行 | long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
@@ -4468,6 +4570,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
           // "Long" is relative to recent conditions: when running steadily at 30 fps (menus / windowless host) or under sustained overload, every frame is > 20 ms; those are not long frames and must not flood the log - a frame has to be 40% above the sliding mean of the last 16 frames to count
           static double ef = 16.7, eg = 8; int lf = r->fr > 20.0 && r->fr > 1.4 * ef, lg = g > 16.7 && g > 1.3 * eg;
           if (r->f == f - 8) { ef += ((r->fr < 3 * ef ? r->fr : 3 * ef) - ef) / 16; eg += ((g < 3 * eg ? g : 3 * eg) - eg) / 16; }
+          if (r->f == f - 8 && f - 8 > 0 && (lf || lg) && hitch_overlay_note) {   // every long frame on the panel too (fps_overlay.h, user 2026-11-16: "每个卡顿 都有 可视化的 了解")
+              const lf_rec *pv = &g_lf[(f - 9) % LFN];
+              hitch_info h = {r->t_s, r->fr, r->nv, g, r->make_ms, r->up_ms, r->up_mb, r->pso, r->lib, r->up, r->rup, r->ls || (f >= 9 && pv->f == f - 9 && pv->ls)};
+              hitch_overlay_note(&h, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));   // the panel's clock (nvn_mtl.m shader_overlay_prepare)
+          }
           if (on && r->f == f - 8 && f - 8 > 0 && (lf || lg)) { char b[1024];
               snprintf(b, sizeof b, "帧 %llu（%.2f s）整帧 %.1f ms，提交+出图 %.1f ms，GPU %.1f ms；新建管线 %u 条 + 着色器库 %u 个共 %.1f ms；上传贴图 首传 %u 张 + 重传 %u 次 %.1f MB / %.1f ms",
                        (unsigned long long)r->f, r->t_s, r->fr, r->nv, g, r->pso, r->lib, r->make_ms, r->up, r->rup, r->up_mb, r->up_ms);
@@ -4478,8 +4585,10 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
               if (lf_detail()) { char d[384]; snprintf(d, sizeof d, "；绘制 %u 次、渲染通道 %u 个、新建贴图视图 %u 个；当场编译补丁变体 %u 个共 %.1f ms，读预编的补丁变体 %u 个，后台编补丁变体 %u 个，边框补丁没好先用原管线画 %u 次", r->draws, r->passes, r->views, r->variants, r->variant_ms, r->variants_pre, r->variants_bg, r->plain_draws); strlcat(b, d, sizeof b); }
               dm_longframe_note(b); } }
         uint64_t g0, g1; if (frame_rec() && mtl_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); } }
+    PSTEP(PS_LONG);
     prev_in = t0; prev_pass = ps; prev_draw = dr;
     dump_frame();
+    PSTEP(PS_DUMP);
     mtl_noread_mark_frame();   // OOT_NOREAD_PROBE (no-op unless set)
     if (sync_lag_frame_on()) { int tk; uint64_t fz = fence_now(&tk); if (!tk && fz) { g_pf_fence[g_pf_n++ & 15] = fz;   // the fence that ends this frame (TOTK_SYNC_LAG=2)
         if (synclog_env() && g_frame >= 1000) LOG("[rd-frame] F%llu present-fence=%llu", (unsigned long long)g_frame, (unsigned long long)fz); } }   // with TOTK_SYNC_LOG: the frame's last fence, for the [rd-wait] attribution
@@ -4495,12 +4604,14 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     else if (g_frame % 300 == 0) { uint64_t d = atomic_exchange(&g_x_drains, 0), dn = atomic_exchange(&g_x_drain_ns, 0);
         pthread_mutex_lock(&g_xq_mu); uint64_t q = g_xq_in - g_xq_done; pthread_mutex_unlock(&g_xq_mu);
         LOG("[nvn] 翻译线程 至帧 %llu：排空等待 %llu 次 / %.1f ms（近 300 帧），队列中 %llu 项", (unsigned long long)g_frame, (unsigned long long)d, dn / 1e6, (unsigned long long)q); }
+    PSTEP(PS_SUMMARY);
     // 真机语义：出图只入队、立即返回；本帧显示时刻按节拍器排，该贴图到「显示时刻 + 一个周期」才可再获取（阻塞在 AcquireTexture）
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
     uint64_t period = panel_period(slotted), now = dm_detclock_enabled() ? guest_ns() : now_ns();
     if (totk_sr_on()) sr_frame(o);
     nvn_pacer pc = {o->pace};
-    uint64_t slot = now + nvn_pace(&pc, now, period);
+    uint64_t slot = now;   // a frame the display link paced is shown from its present on, and the beat follows it (nvn_pace_follow)
+    if (o->follow) nvn_pace_follow(&pc, now); else slot += nvn_pace(&pc, now, period);
     o->pace = pc.target;
     if (idx >= 0 && idx < 4) o->avail[idx] = period ? slot + period : 0;
     static uint64_t prev_slot; if (prev_slot && period) trow(f, "@display_ms", (slot - prev_slot) / 1e6); prev_slot = slot;   // 屏幕上相邻两帧的显示间隔（掉帧看这个） | display interval between two adjacent frames on screen (this is the one to look at for dropped frames)
@@ -4511,8 +4622,19 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         g_pres_iv[g_presn++ % TWIN] = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0);
         { double iv_ = a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0); mtl_ub_present(iv_); }   // 同进程交替测量（DM_NVN_UB）按相统计上屏间隔；没开时只是一次原子读 | same-process alternating measurement (DM_NVN_UB) tallies on-screen present intervals per phase; when off it is just one atomic read
         dm_perf_present(a_ < 0 ? -1 : (a_ > 0 && b_ > 0 ? (a_ - b_) * 1e3 : 0));   // 上屏间隔另存一圈，tsummary 每 300 帧报掉帧（M1 判据） | on-screen present intervals are also kept in a separate ring; tsummary reports dropped frames every 300 frames (M1 criterion)
-        if (a_ > 0) trow(f - 8, "@pres_at_ms", a_ * 1e3 - g_t0_ns / 1e6); }   // 上屏时刻（进程起点 ms；presentedTime 与 mach_absolute_time 同基） | on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
+        if (a_ > 0) trow(f - 8, "@pres_at_ms", a_ * 1e3 - g_t0_ns / 1e6);
+        /* the display link's pacing of the same present (nvn_mtl.m mtl_present_diag): queued, taken at the tick, the
+           tick's target, the drawable copy's GPU end (ms since process start), older frames merged away */
+        double q_in, q_tick, q_tgt, q_blit; int q_merged;
+        if (frame_rec() && mtl_present_diag(n, &q_in, &q_tick, &q_tgt, &q_blit, &q_merged)) {
+            double z = g_t0_ns / 1e6;
+            trow(f - 8, "@pq_in_ms", q_in * 1e3 - z); trow(f - 8, "@pq_tick_ms", q_tick * 1e3 - z);
+            if (q_tgt > 0) trow(f - 8, "@pq_target_ms", q_tgt * 1e3 - z);
+            if (q_blit > 0) trow(f - 8, "@pq_blit_end_ms", q_blit * 1e3 - z);
+            trow(f - 8, "@pq_merged", q_merged);
+        } }   // 上屏时刻（进程起点 ms；presentedTime 与 mach_absolute_time 同基） | on-screen present time (ms since process start; presentedTime shares a time base with mach_absolute_time)
     if (f >= 8 && slow_on()) slow_emit(f - 8);
+    PSTEP(PS_END); present_steps_report(f);
     prev_out = now_ns();
     totk_tl(TL_PRES_OUT, 0, 0);
 }

@@ -186,8 +186,36 @@ probe-gfx: runtime
 
 .PHONY: probe-gpu-vr-ui-layout probe-gpu-visibility probe-gpu-pool-retire probe-gpu-tex-slots probe-gpu-arg-epoch probe-gpu-vertex-streams probe-gpu-vin probe-gpu-fout probe-gpu-pipeline-archive probe-gpu-widen probe-gpu-blockrt probe-gpu-midclear probe-gpu-winding probe-gpu-tile probe-gpu-depth-output probe-gpu-srgb-view probe-gpu-ds-clear probe-gpu-ub-rename probe-gpu-ubo-snapshot probe-gpu-upload-batch probe-gpu-storage-view probe-gpu-linear-rt probe-gpu-texture-retire probe-gpu-texels-region probe-gpu-layer-merge probe-gpu-cube-merge probe-gpu-compressed-alias probe-gpu-drv-c0 probe-gpu-dispatch-chain probe-gpu-copy-alias
 # GPU paths isolated after a kernel panic: each probe runs alone, under the Metal API validation layer.
-probe-gpu-vr-ui-layout probe-gpu-visibility probe-gpu-pool-retire probe-gpu-tex-slots probe-gpu-arg-epoch probe-gpu-vertex-streams probe-gpu-vin probe-gpu-fout probe-gpu-pipeline-archive probe-gpu-widen probe-gpu-blockrt probe-gpu-midclear probe-gpu-winding probe-gpu-tile probe-gpu-depth-output probe-gpu-srgb-view probe-gpu-ds-clear probe-gpu-ub-rename probe-gpu-ubo-snapshot probe-gpu-upload-batch probe-gpu-storage-view probe-gpu-linear-rt probe-gpu-texture-retire probe-gpu-texels-region probe-gpu-layer-merge probe-gpu-cube-merge probe-gpu-compressed-alias probe-gpu-drv-c0 probe-gpu-dispatch-chain probe-gpu-copy-alias: runtime
-	MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert TOTK_HEADLESS=1 build/totk-native rewritten/v0 $@ > analysis/native-$@.json
+# They need a version's game code (rewritten/<version>) and game data (build/game-data/<version>), which a checkout
+# usually lacks (2026-11-15: they named 1.0.0 only, and this Mac holds 1.4.3). PROBE_VERSION picks the version, else the
+# first of v0, v121, v143 whose game code is under PROBE_ROOT. PROBE_ROOT is this folder by default (its game data is
+# made by runtime-<version>, as before), or a work folder's copy of games/totk holding both, used as it is through
+# TOTK_GAME_DATA: make probe-gpu-drv-c0 PROBE_ROOT=<work>/totk/
+PROBE_ROOT ?=
+# A version is usable with its game code, and under a named PROBE_ROOT also its game data (a work folder can hold 1.0.0's
+# code without its data: 2026-11-15 on this Mac).
+PROBE_HAS = $(and $(wildcard $(PROBE_ROOT)rewritten/$(1)/main.patched.bin),$(if $(PROBE_ROOT),$(wildcard $(PROBE_ROOT)build/game-data/$(1)/runtime-tables.bin),here))
+PROBE_VERSION ?= $(firstword $(foreach v,v0 v121 v143,$(if $(call PROBE_HAS,$(v)),$(v))))
+PROBE_BIN = build/totk-native$(if $(filter-out v0,$(PROBE_VERSION)),-$(PROBE_VERSION))
+PROBE_NEEDS = $(if $(PROBE_ROOT),$(PROBE_BIN),runtime$(if $(filter-out v0,$(PROBE_VERSION)),-$(PROBE_VERSION)))
+# Checked while the Makefile is read, so nothing starts building (make -j ran the build beside a checking recipe).
+ifneq ($(filter probe-gpu-%,$(MAKECMDGOALS)),)
+ifeq ($(filter v0 v121 v143,$(PROBE_VERSION)),)
+$(error GPU probes need a version's game code$(if $(PROBE_ROOT), and game data): none of v0, v121, v143 under '$(or $(PROBE_ROOT),.)' (PROBE_VERSION='$(PROBE_VERSION)'); name a work folder with PROBE_ROOT=<work>/totk/)
+endif
+ifneq ($(PROBE_ROOT),)
+ifeq ($(wildcard $(PROBE_ROOT)build/game-data/$(PROBE_VERSION)/runtime-tables.bin),)
+$(error GPU probes: no game data at $(PROBE_ROOT)build/game-data/$(PROBE_VERSION)/runtime-tables.bin)
+endif
+endif
+$(info GPU probe: $(PROBE_VERSION), $(PROBE_BIN), game code $(PROBE_ROOT)rewritten/$(PROBE_VERSION))
+endif
+.PHONY: probe-gpu-version
+probe-gpu-version:
+	@true
+probe-gpu-vr-ui-layout probe-gpu-visibility probe-gpu-pool-retire probe-gpu-tex-slots probe-gpu-arg-epoch probe-gpu-vertex-streams probe-gpu-vin probe-gpu-fout probe-gpu-pipeline-archive probe-gpu-widen probe-gpu-blockrt probe-gpu-midclear probe-gpu-winding probe-gpu-tile probe-gpu-depth-output probe-gpu-srgb-view probe-gpu-ds-clear probe-gpu-ub-rename probe-gpu-ubo-snapshot probe-gpu-upload-batch probe-gpu-storage-view probe-gpu-linear-rt probe-gpu-texture-retire probe-gpu-texels-region probe-gpu-layer-merge probe-gpu-cube-merge probe-gpu-compressed-alias probe-gpu-drv-c0 probe-gpu-dispatch-chain probe-gpu-copy-alias: probe-gpu-version $(if $(filter v0 v121 v143,$(PROBE_VERSION)),$(PROBE_NEEDS))
+	@mkdir -p analysis
+	MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=assert TOTK_HEADLESS=1 $(if $(PROBE_ROOT),TOTK_GAME_DATA="$(PROBE_ROOT)build/game-data/$(PROBE_VERSION)") $(PROBE_BIN) "$(PROBE_ROOT)rewritten/$(PROBE_VERSION)" $@ > analysis/native-$@.json
 	cat analysis/native-$@.json
 .PHONY: desktop-launcher
 # One desktop alias opens the packaged app, with its standard user-data folder.
@@ -420,7 +448,7 @@ probe-gpu-writeback: runtime-botw160
 	MTL_DEBUG_LAYER=1 build/totk-native-botw160 rewritten/botw160 probe-gpu-writeback
 
 # Decals reading the attachment they write (nvn_fbread.h): overlapping draws see each other only through the tile read.
-$(RENDER_PROBE_DIR)/fbread-probe: tests/fbread/probe.m third_party/d2r_gfx/gfx/nvn/nvn_fbread.h
+$(RENDER_PROBE_DIR)/fbread-probe: tests/fbread/probe.m third_party/d2r_gfx/gfx/nvn/nvn_fbread.h third_party/d2r_gfx/gfx/nvn/nvn_fbdep.h
 	@mkdir -p "$(RENDER_PROBE_DIR)"
 	xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -Ithird_party/d2r_gfx/gfx/nvn tests/fbread/probe.m -framework Metal -framework Foundation -o "$@"
 probe-fbread: $(RENDER_PROBE_DIR)/fbread-probe
@@ -481,8 +509,12 @@ build/gfx-dkb/%.o: % $(GFX_HEADERS) Makefile
 	@mkdir -p "$(dir $@)"
 	xcrun clang $(NATIVE_OPT) -g -Wall -Wextra $(GFX_FLAGS) -DGAME_DKB=1 -DGAME_NS2=1 -c "$<" -o "$@"
 .PHONY: runtime-dkb binary-dkb
+# The add-on content volumes (build_app.py step_aoc_ns2 -> extracted/dkb/aoc/<index>); a missing index is not listed.
+build/game-data/dkb/aoc-config.txt: scripts/prepare_romfs_backend.py $(wildcard extracted/dkb/aoc/*/index.json)
+	"$(PY)" scripts/prepare_romfs_backend.py --version dkb --aoc
+game-data-dkb: build/game-data/dkb/aoc-config.txt
 build/totk-native-dkb: $(wildcard runtime/*.[ch] runtime/*.m runtime/*.S) $(GFX_OBJECTS_DKB) Makefile runtime/game_info.plist app/launcher.m runtime/cloud_save.m
-	xcrun clang -std=c11 $(NATIVE_OPT) $(GAME_INFO) -g -Wall -Wextra -Werror -Wno-deprecated-declarations -Ithird_party/d2r_gfx/gfx/nvn/include -DGAME_DKB=1 -DGAME_NS2=1 -Ibuild -I$(OPUS_PREFIX)/include/opus -I$(VPX_PREFIX)/include runtime/loader.c runtime/game_data.c runtime/game_patches_ns2.c runtime/ns2_host.c runtime/ns2_codec.c runtime/ns2_audio_out.c runtime/ns2_opus_ms.c runtime/offline_host.c runtime/world_survey.c runtime/game_slot.c runtime/services.c runtime/romfs.c runtime/threads.c runtime/gate.S runtime/hle_stack.S runtime/hle_stack.c runtime/thread_enter.S runtime/gfx_bridge.c runtime/frontend.m runtime/account.c runtime/input.c runtime/hid_feedback.c runtime/motion_fusion.c runtime/autoload.c runtime/gamepad.m runtime/input_prompts.m runtime/gamepad_feedback.m runtime/gfx_probe.c runtime/vpool_probe.m runtime/gpu_path_probe.m runtime/memory_probe.c runtime/shared_font.c runtime/ipc.c runtime/audio_renderer.c runtime/audio_mixer.c runtime/audio_reverb.c runtime/audio_effects.c runtime/fs_host.c runtime/opus_codec.c runtime/movie_host.c runtime/time_host.c runtime/applet_host.c runtime/swkbd_host.c app/launcher.m runtime/cloud_save.m $(GFX_OBJECTS_DKB) $(OPUS_PREFIX)/lib/libopus.a $(VPX_PREFIX)/lib/libvpx.a -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework ImageIO -framework CoreGraphics -framework CoreText -framework UniformTypeIdentifiers -fobjc-arc -framework Cocoa -framework CoreVideo -framework CoreFoundation -framework AudioToolbox -framework GameController -framework CoreHaptics -framework IOKit -framework IOSurface -o "$@"
+	xcrun clang -std=c11 $(NATIVE_OPT) $(GAME_INFO) -g -Wall -Wextra -Werror -Wno-deprecated-declarations -Ithird_party/d2r_gfx/gfx/nvn/include -DGAME_DKB=1 -DGAME_NS2=1 -Ibuild -I$(OPUS_PREFIX)/include/opus -I$(VPX_PREFIX)/include runtime/loader.c runtime/game_data.c runtime/game_patches_ns2.c runtime/ns2_host.c runtime/aoc_romfs.c runtime/ns2_codec.c runtime/ns2_audio_out.c runtime/ns2_opus_ms.c runtime/offline_host.c runtime/world_survey.c runtime/game_slot.c runtime/services.c runtime/romfs.c runtime/threads.c runtime/gate.S runtime/hle_stack.S runtime/hle_stack.c runtime/thread_enter.S runtime/gfx_bridge.c runtime/frontend.m runtime/account.c runtime/input.c runtime/hid_feedback.c runtime/motion_fusion.c runtime/autoload.c runtime/gamepad.m runtime/input_prompts.m runtime/gamepad_feedback.m runtime/gfx_probe.c runtime/vpool_probe.m runtime/gpu_path_probe.m runtime/memory_probe.c runtime/shared_font.c runtime/ipc.c runtime/audio_renderer.c runtime/audio_mixer.c runtime/audio_reverb.c runtime/audio_effects.c runtime/fs_host.c runtime/opus_codec.c runtime/movie_host.c runtime/time_host.c runtime/applet_host.c runtime/swkbd_host.c app/launcher.m runtime/cloud_save.m $(GFX_OBJECTS_DKB) $(OPUS_PREFIX)/lib/libopus.a $(VPX_PREFIX)/lib/libvpx.a -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework ImageIO -framework CoreGraphics -framework CoreText -framework UniformTypeIdentifiers -fobjc-arc -framework Cocoa -framework CoreVideo -framework CoreFoundation -framework AudioToolbox -framework GameController -framework CoreHaptics -framework IOKit -framework IOSurface -o "$@"
 runtime-dkb binary-dkb: SHADER_LIST ?= ../dkb/assets/shader_list.tsv
 binary-dkb: build/totk-native-dkb build/pso_manifest.tsv build/pso_title.tsv
 runtime-dkb: binary-dkb game-data-dkb

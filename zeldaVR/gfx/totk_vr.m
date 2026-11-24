@@ -8,6 +8,7 @@
 //   headset's own field of view and IPD), waits for the GPU and sends FRAME_READY with that pose's tracking timestamp,
 //   so the Quest can match it to the pose and reproject. The game's frame rate does not limit the headset's.
 #import "totk_vr.h"
+#import "vr_depth_stereo.h"
 #include <sys/time.h>   // futimes: the VR activity file
 #include <TargetConditionals.h>
 #include <math.h>
@@ -95,6 +96,9 @@ int vr_afr(void) { return 0; }
 void vr_set_afr(int on) { (void)on; }
 int vr_ipd_pct(void) { return 100; }
 void vr_set_ipd_pct(int pct) { (void)pct; }
+int vr_dstereo(void) { return 0; }
+void vr_set_dstereo(int on) { (void)on; }
+void vr_residency_swap(id<MTLAllocation> old, id<MTLAllocation> replacement) { (void)old; (void)replacement; }
 #else
 #import <IOSurface/IOSurface.h>
 #include <signal.h>
@@ -120,7 +124,7 @@ static struct {
     struct { int valid; float fov[4],rotation[9]; } frame_projection,ticket_projection[64];
     id<MTLTexture> src_views[SRC_SLOTS][2]; int src_stereo[SRC_SLOTS]; float src_fov[SRC_SLOTS][2][4], src_rotation[SRC_SLOTS][2][9]; int src_oriented[SRC_SLOTS]; float src_menu_aspect[SRC_SLOTS];
     // VR thread
-    id<MTLCommandQueue> q; id<MTLRenderPipelineState> ps, ps_linear; id<MTLSamplerState> smp;
+    id<MTLCommandQueue> q; id<MTLRenderPipelineState> ps, ps_linear, ps_hud, ps_arc; id<MTLSamplerState> smp;
     IOSurfaceRef surf[IMAGES]; id<MTLTexture> img[IMAGES]; uint64_t img_frame[IMAGES]; int eye_w, eye_h;
     _Atomic int recenter; float center[3], right[3], up[3];
     float menu_center[3], menu_right[3], menu_up[3], menu_picture_aspect;
@@ -142,6 +146,8 @@ static struct {
     _Atomic uint64_t native_pairs, native_menu_pairs, native_reprojected, native_uncompensated, native_no_rotation, native_no_owner, native_bad_rotation;
     _Atomic uint64_t native_fov_calibrated,native_fov_uncalibrated;
     _Atomic int frame_native, ticket_native[64];
+    _Atomic uint32_t ticket_scene[64]; uint32_t src_scene[SRC_SLOTS];   // the canvas before the HUD (vr_ui_split), by ticket / picture
+    _Atomic uint32_t ticket_depth[64]; uint32_t src_dref[SRC_SLOTS];   // depth stereo: the frame's depth copy (vr_depth_stereo.h), by ticket / picture
 } g = { .mu = PTHREAD_MUTEX_INITIALIZER, .src_eye = { -1, -1, -1, -1, -1 } };
 void vr_packet_trace(int packets){atomic_store(&g.packet_trace,packets>0?packets:0);}
 void vr_head_only_set(int on){atomic_store(&g.head_only_off,!on);VLOG("reprojection for the head's turn only: %s",on?"on":"off (the game camera's newest base, as before)");}
@@ -208,10 +214,15 @@ static void qmul(const float a[4], const float b[4], float o[4]) {   // a * b (x
    TOTK_VR_EYE_FWD metres ahead (0.15), so his head is behind the near plane (0.21 m). */
 extern uintptr_t runtime_player_pos_address(void) __attribute__((weak_import));
 static _Atomic int g_fp = -1, g_eye_cm = -1;
+static int vr_option(const char *name, int def);
+static void vr_option_set(const char *name, int value);
 int vr_first_person(void) {
     if (atomic_load(&g_fp) < 0) {
         const char *e = getenv("TOTK_VR_FIRST_PERSON");
-#if defined(GAME_BOTW) || defined(TOTK_GAME_V143)
+#if defined(GAME_OOT)
+        /* third person by default (user 2026-11-22); the player's choice is kept (option person) */
+        atomic_store(&g_fp, e ? !strcmp(e, "1") : vr_option("person", 0) != 0);
+#elif defined(GAME_BOTW) || defined(TOTK_GAME_V143)
         atomic_store(&g_fp, e && !strcmp(e, "1"));
 #else
         atomic_store(&g_fp, !(e && !strcmp(e, "0")));
@@ -219,7 +230,13 @@ int vr_first_person(void) {
     }
     return atomic_load(&g_fp);
 }
-void vr_set_first_person(int on) { atomic_store(&g_fp, on != 0); VLOG("view: %s", on ? "first person" : "third person"); }
+void vr_set_first_person(int on) {
+    atomic_store(&g_fp, on != 0);
+#if defined(GAME_OOT)
+    vr_option_set("person", on != 0);
+#endif
+    VLOG("view: %s", on ? "first person" : "third person");
+}
 void vr_set_eye_cm(int cm) { atomic_store(&g_eye_cm, cm < 50 ? 50 : cm > 250 ? 250 : cm); VLOG("first person: eyes %d cm above the feet", atomic_load(&g_eye_cm)); }
 /* Looking down moves the eyes forward (user 2026-10-29 on the Quest: "头显往下看的时候 自动 往前移动30厘米 这样可以看到 肚子"):
    along where the view points, flattened, up to g_lean_cm when it points 60 degrees or more below the horizon, eased in
@@ -233,13 +250,14 @@ void vr_set_lean_cm(int cm) { atomic_store(&g_lean_cm, cm < 0 ? 0 : cm > 100 ? 1
 /* The VR page's switches, one file (TOTK_VR_OPTIONS; the launcher: <data>/vr-options.txt), a "name=value" line each:
    mirror (the Mac window), 6dof (the head's position), snap (snap turning). Read once, written whole on a change. */
 static pthread_mutex_t g_opt_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { char name[16]; int value; } g_opt[16]; static int g_opt_n = -1;
+enum { VR_OPT_MAX = 64 };
+static struct { char name[16]; int value; } g_opt[VR_OPT_MAX]; static int g_opt_n = -1;
 static void opt_load_locked(void) {
     if (g_opt_n >= 0) return;
     g_opt_n = 0;
     const char *p = getenv("TOTK_VR_OPTIONS"); FILE *f = p ? fopen(p, "r") : NULL; if (!f) return;
     char line[64];
-    while (g_opt_n < 16 && fgets(line, sizeof line, f)) {
+    while (g_opt_n < VR_OPT_MAX && fgets(line, sizeof line, f)) {
         char *eq = strchr(line, '='); if (!eq || eq == line || eq - line >= 16) continue;
         memcpy(g_opt[g_opt_n].name, line, (size_t)(eq - line)); g_opt[g_opt_n].name[eq - line] = 0; g_opt[g_opt_n].value = atoi(eq + 1); g_opt_n++;
     }
@@ -253,8 +271,8 @@ static int vr_option(const char *name, int def) {
 static void vr_option_set(const char *name, int value) {
     pthread_mutex_lock(&g_opt_mu); opt_load_locked(); int i = 0;
     while (i < g_opt_n && strcmp(g_opt[i].name, name)) i++;
-    if (i == g_opt_n && g_opt_n < 16) { snprintf(g_opt[i].name, sizeof g_opt[i].name, "%s", name); g_opt_n++; }
-    if (i < 16) g_opt[i].value = value;
+    if (i == g_opt_n && g_opt_n < VR_OPT_MAX) { snprintf(g_opt[i].name, sizeof g_opt[i].name, "%s", name); g_opt_n++; }
+    if (i < VR_OPT_MAX) g_opt[i].value = value;
     const char *p = getenv("TOTK_VR_OPTIONS"); FILE *f = p ? fopen(p, "w") : NULL;
     if (f) { for (int j = 0; j < g_opt_n; j++) fprintf(f, "%s=%d\n", g_opt[j].name, g_opt[j].value); fclose(f); }
     pthread_mutex_unlock(&g_opt_mu);
@@ -286,6 +304,23 @@ int vr_afr(void) {
    30-200吗？": above 100 the world looks smaller and deeper. Option ipd_pct, 30..200, 100 by default. */
 int vr_ipd_pct(void) { int v = vr_option("ipd_pct", 100); return v < 30 ? 30 : v > 200 ? 200 : v; }
 void vr_set_ipd_pct(int pct) { pct = pct < 30 ? 30 : pct > 200 ? 200 : pct; vr_option_set("ipd_pct", pct); VLOG("stereo: the eyes %d%% of the headset's distance apart", pct); }
+/* Depth-reprojected stereo (vr_depth_stereo.m; Ocarina of Time, user 2026-11-22: "转头时才显得拉伸，那就是缺立体"):
+   each eye's picture made from the game's one picture and its scene depth. Option dstereo, off by default (the user
+   on the Quest after quest05: "还是不行"; an unfinished candidate stays off until it is right); flag vr_dstereo 0/1.
+   Only where a game hands its scene depth over (OOT, TotK 1.4.3); alternating eyes (afr) takes precedence.
+   TOTK_VR_DSTEREO=1 starts with it on; key U and the flag switch it for this session only (user 2026-11-22: "键盘i建
+   可以切换 对比"), so a comparison never changes the saved option. */
+static _Atomic int g_dstereo = -1;
+int vr_dstereo(void) {
+#if defined(GAME_OOT) || defined(TOTK_GAME_V143)
+    int v = atomic_load_explicit(&g_dstereo, memory_order_relaxed);
+    if (v < 0) { const char *e = getenv("TOTK_VR_DSTEREO"); v = e ? atoi(e) != 0 : vr_option("dstereo", 0) != 0; atomic_store(&g_dstereo, v); }
+    return v;
+#else
+    return 0;
+#endif
+}
+void vr_set_dstereo(int on) { atomic_store(&g_dstereo, on != 0); VLOG("stereo from the scene depth: %s", on ? "on" : "off (one picture for both eyes)"); }
 #if !defined(GAME_BOTW) && !defined(TOTK_GAME_V143)
 void vr_set_afr(int on) { vr_option_set("afr", on != 0); VLOG("stereo by alternating eyes: %s", on ? "on (the game renders each eye in turn)" : "off (one camera for both eyes)"); }
 #elif defined(TOTK_GAME_V143)
@@ -302,7 +337,12 @@ void vr_set_6dof(int on) { vr_option_set("6dof", on != 0); VLOG("the head's posi
    right-stick flick past 70% sends the stick fully that way for snap ms (the VR page; option "snap", 0 = smooth turning
    as before) while the headset stays dark (g_blank_until), then nothing until the stick is back near the centre. */
 static _Atomic uint64_t g_blank_until;
-int vr_snap_ms(void) { int v = vr_option("snap", 0); return v < 0 ? 0 : v > 600 ? 600 : v; }
+#ifdef GAME_OOT
+enum { VR_SNAP_DEFAULT = 200 };   /* snap turning in first person, 30 degrees a step */
+#else
+enum { VR_SNAP_DEFAULT = 0 };
+#endif
+int vr_snap_ms(void) { int v = vr_option("snap", VR_SNAP_DEFAULT); return v < 0 ? 0 : v > 600 ? 600 : v; }
 void vr_set_snap_ms(int ms) { vr_option_set("snap", ms < 0 ? 0 : ms > 600 ? 600 : ms); VLOG("turning: %s (%d ms a step)", ms > 0 ? "snap" : "smooth", ms); }
 /* The game's vibration on the Quest controllers ("按建议 都做", 2026-10-30): runtime/hid_feedback.c hands each value it
    gets (side 0 left, 1 right; the stronger of the low / high band) to runtime_vr_haptic. Sent for 80 ms, again when it
@@ -420,12 +460,122 @@ static void gestures(uint64_t now, const vr_controls *c, gesture_state *gs) {
     if (shield) { if (!shield_since) shield_since = now; gs->shield = now - shield_since > 100000000ull; } else shield_since = 0;
     const float speed = sqrtf(h[1].v[0] * h[1].v[0] + h[1].v[1] * h[1].v[1] + h[1].v[2] * h[1].v[2]);
     if (!gs->bow && speed > 2.2f && now - swing_at > 300000000ull && !(c->rgrip > 0.5f)) { swing_at = now; }
+    {   /* each fast movement of the right hand and what it gave (2026-11-19, Breath of the Wild: "挥剑没反应") */
+        static float peak; static uint64_t peak_at;
+        if (speed > 1.0f) { if (speed > peak) peak = speed; peak_at = now; }
+        else if (peak > 0 && now - peak_at > 150000000ull) {
+            VLOG("swing: right hand %.1f m/s (needs %.1f)%s%s", peak, 2.2f, gs->bow ? ", bow pose" : "", c->rgrip > 0.5f ? ", right grip held" : "");
+            peak = 0; }
+    }
     gs->swing = now - swing_at < 120000000ull;
     gs->slot_r = lf[1] < 0.0f && lu[1] > -0.30f && lr[1] > 0.0f;
     gs->slot_l = lf[0] < 0.0f && lu[0] > -0.30f && lr[0] < 0.0f;
     const int slot[2] = { gs->slot_l, gs->slot_r };
     for (int i = 0; i < 2; i++) { if (slot[i] && !was_slot[i]) vr_link_send_haptic(i, 30000000ull, 200, 0.4f); was_slot[i] = slot[i]; }   // a buzz on reaching a shoulder
 }
+#ifdef GAME_OOT
+/* Ocarina of Time has its own layout (oot_vr_pad.h): the game's buttons by name, the left stick's click as a shift, the
+   right stick turning the view in first person. */
+#include "../runtime/oot_vr_pad.h"
+#include "../runtime/oot_vr_gesture.h"
+#include "../runtime/oot_vr_bow.h"
+extern float runtime_oot_vr_game_fov_deg(void) __attribute__((weak_import));
+/* Link's body in first person (option body): 0 his arms, 1 nothing, 2 the whole body (his shadow always stays). */
+int vr_oot_body_mode(void) { const int v = vr_option("body", 0); return v < 0 || v > 2 ? 0 : v; }
+void vr_oot_set_body_mode(int m) { vr_option_set("body", m < 0 || m > 2 ? 0 : m); VLOG("first person body: %s", m == 1 ? "hidden" : m == 2 ? "whole" : "arms"); }
+/* The player's arm, shoulder to wrist (option arm_cm, 30..80, 55 by default): it sets how far a metre of hand movement goes on
+   Link's shorter arm. The hand's tilt about the controller's side axis (option hand_tilt, degrees, -60..60). */
+int vr_oot_arm_cm(void) { const int v = vr_option("arm_cm", 55); return v < 30 ? 30 : v > 80 ? 80 : v; }
+void vr_oot_set_arm_cm(int cm) { vr_option_set("arm_cm", cm < 30 ? 30 : cm > 80 ? 80 : cm); VLOG("the player's arm: %d cm", cm); }
+int vr_oot_hand_tilt(void) { const int v = vr_option("hand_tilt", 0); return v < -60 ? -60 : v > 60 ? 60 : v; }
+void vr_oot_set_hand_tilt(int deg) { vr_option_set("hand_tilt", deg < -60 ? -60 : deg > 60 ? 60 : deg); VLOG("the hand's tilt: %d degrees", deg); }
+static _Atomic int g_oot_holding;   /* the sword is out, or something is carried: the fingers stop around it */
+int vr_oot_holding(void) { return atomic_load(&g_oot_holding); }
+static _Atomic int g_oot_aiming;    /* the game is aiming the slingshot or the bow (its own narrower view) */
+int vr_oot_aiming(void) { return atomic_load(&g_oot_aiming); }
+int vr_oot_left_handed(void) { const char *e = getenv("TOTK_VR_LEFTY"); return e ? !strcmp(e, "1") : vr_option("lefty", 0) != 0; }   /* the environment: a test run, the player's setting untouched */
+void vr_oot_set_left_handed(int on) { vr_option_set("lefty", on != 0); VLOG("the sword hand: %s", on ? "left" : "right"); }
+/* The hands in the head's level frame for the gestures, and in the recentred frame the game's aim looks along for the bow.
+   Left-handed: the hands change places and the sides mirror, so the same gestures hold for the other hand. */
+static int oot_hands(const vr_controls *c, int lefty, oot_hand out[2], float aim[2][3]) {
+    vr_hand h[2]; vr_link_hands(h); vr_pose hp;
+    if (!vr_link_pose(&hp) || !h[0].have || !h[1].have) return 0;
+    float f[3]; const float nz[3] = { 0, 0, -1 }; qrot(hp.q, nz, f);
+    const float fl = sqrtf(f[0] * f[0] + f[2] * f[2]); if (fl < 1e-3f) return 0;
+    const float fx = f[0] / fl, fz = f[2] / fl, rx = -fz, rz = fx;
+    const float ref[4] = { g.hl_ref[0], g.hl_ref[1], g.hl_ref[2], g.hl_ref[3] }, inv[4] = { -ref[0], -ref[1], -ref[2], ref[3] };
+    for (int i = 0; i < 2; i++) {
+        const int k = lefty ? 1 - i : i;
+        const float d[3] = { h[k].p[0] - hp.p[0], h[k].p[1] - hp.p[1], h[k].p[2] - hp.p[2] };
+        oot_hand *o = &out[i]; memset(o, 0, sizeof *o); o->have = 1;
+        o->f = d[0] * fx + d[2] * fz; o->r = (d[0] * rx + d[2] * rz) * (lefty ? -1 : 1); o->u = d[1];
+        memcpy(o->v, h[k].v, sizeof o->v);
+        o->vf = h[k].v[0] * fx + h[k].v[2] * fz; o->vr = (h[k].v[0] * rx + h[k].v[2] * rz) * (lefty ? -1 : 1);
+        o->grip = k ? c->rgrip : c->lgrip;
+        const float tip0[3] = { 0, 0, -0.30f }; float t[3]; qrot(h[k].q, tip0, t);   /* the sword's tip, 30 cm along the controller */
+        const float w[3] = { h[k].w[1] * t[2] - h[k].w[2] * t[1], h[k].w[2] * t[0] - h[k].w[0] * t[2], h[k].w[0] * t[1] - h[k].w[1] * t[0] };
+        const float vt[3] = { h[k].v[0] + w[0], h[k].v[1] + w[1], h[k].v[2] + w[2] };
+        o->tip_speed = sqrtf(vt[0] * vt[0] + vt[1] * vt[1] + vt[2] * vt[2]);
+        qrot(inv, d, aim[i]);
+    }
+    return 1;
+}
+extern int runtime_oot_vr_fp_active(void) __attribute__((weak_import));
+extern float runtime_oot_vr_move_turn(void) __attribute__((weak_import));
+extern void runtime_oot_vr_yaw_add(float radians) __attribute__((weak_import));
+extern int runtime_oot_vr_child(void) __attribute__((weak_import));
+extern int runtime_oot_vr_in_event(void) __attribute__((weak_import));
+static _Atomic int g_oot_big_screen;   /* the left-stick shift + Menu: the big screen instead of the head view */
+int vr_oot_big_screen(void) { return atomic_load(&g_oot_big_screen); }
+static float oot_snap_degrees(void) { const int ms = vr_snap_ms(); return ms <= 0 ? 0 : ms <= 120 ? 20 : ms <= 200 ? 30 : 45; }
+extern int vr_oot_weapon_in_hand(void) __attribute__((weak));   /* oot_vr_props.inc: the game has a weapon in his hand */
+static void oot_gamepad(uint64_t now, const vr_controls *c, const float ax[4], uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static oot_pad_state st; static uint64_t last_bits; static int said;
+    const int world = world_camera_running(now), lefty = vr_oot_left_handed(), motion = world && vr_motion();
+    const float game_fov = world && runtime_oot_vr_game_fov_deg ? runtime_oot_vr_game_fov_deg() : 0;
+    const int aiming = oot_bow_is_aiming(game_fov);
+    atomic_store(&g_oot_aiming, aiming);
+    oot_pad_in in = { c->buttons, lefty ? c->rtrig : c->ltrig, lefty ? c->ltrig : c->rtrig, lefty ? c->rgrip : c->lgrip, lefty ? c->lgrip : c->rgrip,
+                      { ax[0], ax[1], ax[2], ax[3] },
+                      world && !aiming && runtime_oot_vr_fp_active && runtime_oot_vr_fp_active(), !motion, oot_snap_degrees(),
+                      world && runtime_oot_vr_move_turn ? runtime_oot_vr_move_turn() : 0 };
+    oot_pad_out o;
+    oot_hand hands[2]; float aim[2][3]; const int have_hands = motion && oot_hands(c, lefty, hands, aim);
+    in.grips_are_buttons = !have_hands;   /* no tracked hands: the grips stay L and R */
+    { static int was = -1; const int event = runtime_oot_vr_in_event && runtime_oot_vr_in_event(), now_state = world | motion << 1 | have_hands << 2 | event << 3;
+      if (now_state != was) { was = now_state; VLOG("controllers: world %d, motion %d, hands %d, game event %d", world, motion, have_hands, event); } }
+    pthread_mutex_lock(&mu);
+    oot_pad_step(&st, now, &in, &o);
+    if (have_hands && !(c->buttons & VR_PAD_LSTICK)) {   /* the left-stick shift has the grips */
+        static oot_gesture_state gs; oot_gesture_out go;
+        oot_gesture_step(&gs, now, hands, &go);
+        atomic_store(&g_oot_holding, gs.sword || gs.carrying);
+        if (go.bits & OOT_GEST_A) o.bits |= 1ull << OOT_SW_A;
+        if ((go.bits & OOT_GEST_AWAY) && vr_oot_weapon_in_hand && vr_oot_weapon_in_hand()) o.bits |= 1ull << OOT_SW_X;   /* without a weapon X is another action */
+        if (go.bits & OOT_GEST_Y) o.bits |= 1ull << OOT_SW_Y;
+        if (go.bits & OOT_GEST_ZL) o.bits |= 1ull << OOT_SW_ZL;
+        if (go.has_stick) {   /* a throw goes the way the hand went, in the view's frame as the left stick does */
+            const float tc = cosf(in.move_turn), ts = sinf(in.move_turn);
+            o.stick[0] = go.stick[0] * tc + go.stick[1] * ts; o.stick[1] = -go.stick[0] * ts + go.stick[1] * tc;
+        }
+        for (int i = 0; i < 2; i++) if (go.buzz[i]) vr_link_send_haptic(lefty ? 1 - i : i, 30000000ull, 200, 0.4f);
+        if (aiming) {   /* the line from the drawing hand to the bow hand aims the shot */
+            oot_bow_out b; oot_bow_step(game_fov, aim[0], aim[1], &b);
+            if (b.holding && !ax[2] && !ax[3]) { o.stick[2] = b.stick[0]; o.stick[3] = b.stick[1]; }
+        }
+    }
+    if (!said) { said = 1; VLOG("Quest controllers: Ocarina of Time's layout (A B X Y, triggers ZL / ZR, Menu + / hold recentres, left stick click is a shift)"); }
+    if (o.bits != last_bits) { VLOG("pad: Quest %02x -> Switch %04llx (%s)", c->buttons, (unsigned long long)o.bits, world ? "world" : "menu"); last_bits = o.bits; }
+    pthread_mutex_unlock(&mu);
+    if (o.yaw != 0 && runtime_oot_vr_yaw_add) runtime_oot_vr_yaw_add(o.yaw);
+    if (o.recenter) { vr_recenter(); VLOG("Menu held: recentred"); }
+    if (o.toggle_person) vr_set_first_person(!vr_first_person());
+    if (o.toggle_mono) vr_set_dstereo(!vr_dstereo());
+    if (o.toggle_screen) { const int big = !atomic_load(&g_oot_big_screen); atomic_store(&g_oot_big_screen, big); VLOG("view: %s", big ? "big screen" : "head view"); }
+    *buttons = o.bits; *lx = (int32_t)(o.stick[0] * 32767); *ly = (int32_t)(o.stick[1] * 32767);
+    *rx = (int32_t)(o.stick[2] * 32767); *ry = (int32_t)(o.stick[3] * 32767);
+}
+#endif
 int vr_gamepad(int plain, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {   // plain: the settings panel (by name)
     static int on = -1; if (on < 0) { const char *e = getenv("TOTK_VR_PAD"); on = !(e && !strcmp(e, "0")); }
     vr_controls c;
@@ -443,6 +593,9 @@ int vr_gamepad(int plain, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *
       if (!looked) { looked = 1; path = getenv("TOTK_VR_ACTIVITY"); if (path && !*path) path = NULL; }
       if (path && (c.buttons || ax[0] || ax[1] || ax[2] || ax[3]) && now - touched > 5000000000ull) {
           touched = now; int fd = open(path, O_WRONLY | O_CREAT, 0644); if (fd >= 0) { futimes(fd, NULL); close(fd); } } }
+#ifdef GAME_OOT
+    if (!plain) { oot_gamepad(now, &c, ax, buttons, lx, ly, rx, ry); return 1; }
+#endif
     uint64_t b = 0;
     pthread_mutex_lock(&mu);
     if (!said) { said = 1; VLOG("Quest controllers: on (in the world: A tap A / hold run, B jump, X tap cancel / hold the settings, Y abilities, triggers attack / shield, grips bow / throw, menu + right stick the d-pad)"); }
@@ -498,7 +651,10 @@ int vr_gamepad(int plain, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *
         }
         if (now < pmenu.pulse_until) b |= pmenu.pulse_bits;
     } else {   // menus, the map, cut scenes: by name
-        pa.down_at = px.down_at = pls.down_at = prs.down_at = pmenu.down_at = 0; settings_sent = 0;
+        /* Only the world's own call (plain 0) forgets the world's presses: runtime/gamepad.m asks for the panel's pad
+           (plain 1) in every refresh too, and that call cleared them, so a tap of A, X, a stick click or the menu
+           button never gave its button in the world (2026-11-19, Breath of the Wild: "a 不能捡"). */
+        if (!plain) { pa.down_at = px.down_at = pls.down_at = prs.down_at = pmenu.down_at = 0; settings_sent = 0; }
         if (c.buttons & VR_PAD_A) b |= B << SW_A;
         if (c.buttons & VR_PAD_B) b |= B << SW_B;
         if (c.buttons & VR_PAD_X) b |= B << SW_X;
@@ -511,6 +667,11 @@ int vr_gamepad(int plain, uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *
         if (c.lgrip > 0.5f) b |= B << SW_L;
         if (c.rgrip > 0.5f) b |= B << SW_R;
     }
+    if (!plain) {   /* what the game gets, when it changes (2026-11-19: BotW's A did nothing) */
+        static uint64_t last_b; static int last_world = -1; const int world = world_camera_running(now);
+        if (b != last_b || world != last_world) {
+            VLOG("pad: Quest %02x -> Switch %04llx (%s)", c.buttons, (unsigned long long)b, world ? "world" : "menu");
+            last_b = b; last_world = world; } }
     pthread_mutex_unlock(&mu);
     *buttons = b; *lx = (int32_t)(ax[0] * 32767); *ly = (int32_t)(ax[1] * 32767); *rx = (int32_t)(ax[2] * 32767); *ry = (int32_t)(ax[3] * 32767);
     return 1;
@@ -535,6 +696,14 @@ void vr_set_offset_cm(int axis, int cm) {
     if (f) { fprintf(f, "%d %d %d\n", atomic_load(&g_off_cm[0]), atomic_load(&g_off_cm[1]), atomic_load(&g_off_cm[2])); fclose(f); }
     static const char *const names[3] = { "up", "forward", "right" }; VLOG("camera offset: %s %d cm", names[axis], atomic_load(&g_off_cm[axis]));
 }
+#ifdef GAME_OOT
+/* Game units per metre of the player in first person: Link's arm against the player's (oot_vr_arms.inc), so leaning and the
+   eyes' distance fit the hands the player sees at his scale. */
+static _Atomic uint32_t g_oot_world_scale = 0x3f800000u;
+void vr_oot_set_world_scale(float s) { uint32_t b; memcpy(&b, &s, 4); atomic_store(&g_oot_world_scale, b); }
+static float vr_oot_world_scale(void) { const uint32_t b = atomic_load(&g_oot_world_scale); float s; memcpy(&s, &b, 4); return s > 0.1f && s < 2 ? s : 1; }
+static float g_oot_head_share;   /* first person: how much of the head's own movement the camera takes (eased with the switch) */
+#endif
 static void offset_update(vr_cam_state *s, float d[3]) {   // world axes from the game camera's right axis (the hook's game_right)
     offset_load();
     float r[4]; memcpy(r, s->game_right, sizeof r);
@@ -542,8 +711,16 @@ static void offset_update(vr_cam_state *s, float d[3]) {   // world axes from th
     d[0] = d[1] = d[2] = 0;
     float rt6 = rt, up6 = up, fw6 = fw;
 #if !defined(GAME_BOTW) && !defined(TOTK_GAME_V143)
-    if (g_hl_pos_have && vr_6dof()) {   // the head's movement (-z is forward), at most a metre each way
-        float q[3]; for (int i = 0; i < 3; i++) q[i] = g_hl_pos[i] == g_hl_pos[i] ? fmaxf(-1, fminf(1, g_hl_pos[i])) : 0;
+#ifdef GAME_OOT
+    const float head_share = vr_6dof() ? 1 : g_oot_head_share;
+#else
+    const float head_share = vr_6dof() ? 1 : 0;
+#endif
+    if (g_hl_pos_have && head_share > 0) {   // the head's movement (-z is forward), at most a metre each way
+        float q[3]; for (int i = 0; i < 3; i++) q[i] = g_hl_pos[i] == g_hl_pos[i] ? head_share * fmaxf(-1, fminf(1, g_hl_pos[i])) : 0;
+#ifdef GAME_OOT
+        { const float k = 1 + g_oot_head_share * (vr_oot_world_scale() - 1); for (int i = 0; i < 3; i++) q[i] *= k; }
+#endif
         rt6 += q[0]; up6 += q[1]; fw6 -= q[2];
     }
 #endif
@@ -551,9 +728,32 @@ static void offset_update(vr_cam_state *s, float d[3]) {   // world axes from th
     const float o[4] = { d[0], d[1], d[2], 0 }; memcpy(s->off, o, sizeof o);
 }
 int vr_eye_spring_ms(void); extern _Atomic int g_spring_dev_mm;   // (below, with the VR page's options)
+#ifdef GAME_OOT
+/* First person in Ocarina of Time: the hook (games/oot/runtime/oot_vr.h) puts the eyes above Link's feet; here only the
+   eased switch (0.6 s), their height (a child's 1.0, an adult's 1.55; flag vr_eye overrides) and how far ahead of them. */
+static void oot_first_person_update(vr_cam_state *s) {
+    const int target = vr_first_person();
+    static float b = -1; static uint64_t b_at; const uint64_t t = now_ns();
+    if (b < 0) b = target ? 1 : 0;
+    else { const float step = (float)((t - b_at) / 1e9) / 0.6f; b = target ? fminf(1, b + step) : fmaxf(0, b - step); }
+    b_at = t;
+    g_oot_head_share = b;
+    float d[3]; offset_update(s, d);
+    if (!target && b <= 0) { s->fp_blend = 0; return; }
+    const int set = atomic_load(&g_eye_cm);
+    const float eye = set > 0 ? set / 100.0f : runtime_oot_vr_child && !runtime_oot_vr_child() ? 1.55f : 1.0f;
+    const float up[4] = { 0, eye, 0, 0 };
+    memcpy(s->fp_up, up, sizeof up);
+    s->fp_fwd = 0.14f;
+    s->fp_blend = b * b * (3 - 2 * b);
+}
+#endif
 static void first_person_update(void) {   // VR thread, each frame (the lookup once a second)
     vr_cam_state *s = g_vr_headlook;
     if (!s) return;
+#ifdef GAME_OOT
+    oot_first_person_update(s); return;
+#endif
     float d[3]; offset_update(s, d);
     extern _Atomic int g_vr_hidehead_fp;   // nvn_mtl.m: hide the player's head while the camera is in it
     extern _Atomic int g_vr_eye_track; extern int vr_head_eye(float off[3], uint64_t max_age_ns);   // nvn_mtl.m: the eyes on the head bone
@@ -568,7 +768,12 @@ static void first_person_update(void) {   // VR thread, each frame (the lookup o
       b_at = t; }
     if (!target && b <= 0) { __atomic_store_n(&s->fp_pos, 0, __ATOMIC_RELEASE); __atomic_store_n(&s->fp_lag, 0, __ATOMIC_RELEASE); atomic_store(&g_vr_hidehead_fp, 0); atomic_store(&g_vr_eye_track, 0); return; }
     s->fp_blend = b * b * (3 - 2 * b);
+#ifdef GAME_BOTW
+    /* 150: Breath of the Wild's Link, the user on the Quest 2026-11-19 (TotK's 170 put the camera over his head) */
+    if (atomic_load(&g_eye_cm) < 0) { const char *e = getenv("TOTK_VR_EYE"); atomic_store(&g_eye_cm, e ? (int)(atof(e) * 100 + 0.5f) : 150); }
+#else
     if (atomic_load(&g_eye_cm) < 0) { const char *e = getenv("TOTK_VR_EYE"); atomic_store(&g_eye_cm, e ? (int)(atof(e) * 100 + 0.5f) : 170); }   // 170: the user on the Quest, 2026-10-29 (155 before)
+#endif
     static float fwd = -1; if (fwd < 0) { const char *e = getenv("TOTK_VR_EYE_FWD"); fwd = e ? (float)atof(e) : 0.15f; if (fwd < 0 || fwd > 1) fwd = 0.15f; }
 #ifdef GAME_BOTW
     /* BotW has its own player-position owner. TotK's palette identities, body
@@ -679,6 +884,9 @@ void vr_set_deadband(int tenths) { atomic_store(&g_deadband_tenths, tenths < 0 ?
 #elif defined(TOTK_GAME_V143)
 void vr_set_deadband(int tenths) { (void)tenths; } /* Shared TotK flag API only. */
 #endif
+#ifdef GAME_OOT
+int vr_oot_big_screen(void);
+#endif
 static void headlook_update(const vr_pose *head, int recenter) {
 #if !defined(GAME_BOTW) && !defined(TOTK_GAME_V143)
     if (atomic_load(&g_deadband_tenths) < 0) { const char *e = getenv("TOTK_VR_DEADBAND"); atomic_store(&g_deadband_tenths, e ? (int)(atof(e) * 10 + 0.5f) :
@@ -691,6 +899,10 @@ static void headlook_update(const vr_pose *head, int recenter) {
 #endif
     vr_cam_state *s = g_vr_headlook;
     if (!s) return;
+#ifdef GAME_OOT
+    /* the game's own camera, on the big screen: asked for, or a cutscene in first person */
+    if (vr_oot_big_screen() || (vr_first_person() && runtime_oot_vr_in_event && runtime_oot_vr_in_event())) { __atomic_store_n(&s->on, 0, __ATOMIC_RELEASE); return; }
+#endif
     if (atomic_load(&g_pitch_lock) < 0) { const char *e = getenv("TOTK_VR_PITCH"); atomic_store(&g_pitch_lock, !(e && !strcmp(e, "0"))); }
     __atomic_store_n(&s->level, (uint32_t)atomic_load(&g_pitch_lock), __ATOMIC_RELAXED);
     if (!g.hl_have_ref || recenter) {
@@ -713,7 +925,7 @@ static void headlook_update(const vr_pose *head, int recenter) {
     float band = atomic_load(&g_deadband_tenths) / 10.0f * (float)M_PI / 180;
     if (g.hl_have_sent && !recenter && band > 0) {
         float d = fabsf(r[0] * g.hl_sent[0] + r[1] * g.hl_sent[1] + r[2] * g.hl_sent[2] + r[3] * g.hl_sent[3]);
-        if (2 * acosf(fminf(d, 1)) < band) { atomic_fetch_add(&g.hl_held, 1); return; }
+        if (2 * acosf(fminf(d, 1)) < band) { atomic_fetch_add(&g.hl_held, 1); __atomic_store_n(&s->on, 1, __ATOMIC_RELEASE); return; }   // on again after the big screen or a scene, with the head held still
     }
 #endif
     memcpy(g.hl_sent, r, sizeof r); g.hl_have_sent = 1;
@@ -752,12 +964,19 @@ static void headlook_fov(const vr_views *v) {
     if (!runtime_aspect_vr(a, k)) { VLOG("the game's field of view stays its own (no Vert+ stubs)"); g.fov_on = -1; return; }
     g.fov_tanh = h; g.fov_aspect = a; g.fov_on = 1;
     VLOG("the game renders the headset's view: %.0f x %.0f degrees", 2 * atanf(w) * 180 / M_PI, 2 * atanf(h) * 180 / M_PI);
+#ifdef GAME_OOT
+    { extern void vr_resolution(int *, int *); extern void runtime_oot_vr_canvas(unsigned, unsigned);   // the canvas takes the VR page's size
+      int rw = 0, rh = 0; vr_resolution(&rw, &rh); if (rw > 0 && rh > 0) runtime_oot_vr_canvas((unsigned)rw, (unsigned)rh); }
+#endif
 }
 
 /* The picture of a frame the game rendered with head pose p: a plane far ahead along p's view (TOTK_VR_GAME_FOV, the
    game's vertical field of view in degrees, 50 by default; the width from the picture's shape). The headset then
    reprojects it to the current pose, so the world stays put while the head turns. */
 static void headlook_place(const vr_pose *p, double aspect) {
+    /* The plane has the view's own ratio, whatever the picture's: Ocarina of Time squeezes that view across its whole 16:9
+       canvas (run pj01: every 3D pass 1920x1080 at aspect 1.1137; the bars are only the window's, present_viewport). A plane
+       of the canvas's shape showed the world 1.6 times too wide on the stand-in headset, 1.84 on the Quest ("世界是拉伸的"). */
     const float D = 10, hh = 2 * D * (g.fov_on > 0 ? g.fov_tanh : tanf(game_vfov() * (float)M_PI / 360)),
                 ww = hh * (g.fov_on > 0 ? g.fov_aspect : (float)aspect);
     const float nz[3] = { 0, 0, -D }, ex[3] = { ww, 0, 0 }, ey[3] = { 0, hh, 0 };
@@ -873,6 +1092,10 @@ void vr_present_queued(uint64_t ticket) {   // the replay thread, at the game's 
     g.frame_projection.valid=0;pthread_mutex_unlock(&g.mu);
 #endif
     atomic_store(&g.ticket_native[ticket % 64], atomic_exchange(&g.frame_native, 0));
+#if defined(GAME_OOT) || defined(TOTK_GAME_V143)
+    atomic_store(&g.ticket_scene[ticket % 64], vr_ui_take_scene());
+    atomic_store(&g.ticket_depth[ticket % 64], vr_ds_take_captured());   // depth stereo: this frame's depth copy goes with its picture
+#endif
     if (g_vr_headlook) { atomic_store(&g.ticket_seq[ticket % 64], atomic_exchange(&g.frame_seq, 0)); atomic_store(&g.ticket_eye[ticket % 64], atomic_exchange(&g.frame_eye, 0)); }
 }
 void vr_source_native_frame(void) { atomic_store(&g.frame_native, 1); }
@@ -921,6 +1144,8 @@ static void vr_residency_replace(id<MTLAllocation> old,id<MTLAllocation> replace
     [g.rs addAllocation:replacement];[g.rs commit];
     pthread_mutex_unlock(&mutex);
 }
+/* vr_depth_stereo.m: its depth copies are written on the game's queue too */
+void vr_residency_swap(id<MTLAllocation> old, id<MTLAllocation> replacement) { if (g.rs && replacement) vr_residency_replace(old, replacement); }
 
 static int source_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> src, const int crop[4], uint64_t ticket, int eye, const float fov[2][4], const float rotation[2][9], float menu_aspect);
 int vr_source_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> src, const int crop[4], uint64_t ticket) { return source_encode(cb, src, crop, ticket, -2, NULL, NULL, 0); }
@@ -989,6 +1214,7 @@ static int source_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> src, const int
                       if (kind == VR_NATIVE_WORLD) memcpy(g.src_fov[s], fov, sizeof g.src_fov[s]);
                       else memset(g.src_fov[s], 0, sizeof g.src_fov[s]); }
                   else { g.src_used[s] = g_vr_headlook ? atomic_load(&g.ticket_seq[ticket % 64]) : 0;   // 0: not matched, placed by the newest pose
+                         g.src_scene[s] = atomic_exchange(&g.ticket_scene[ticket % 64], 0); g.src_dref[s] = atomic_exchange(&g.ticket_depth[ticket % 64], 0);   // depth stereo: 0 none
                          g.src_eye[s] = atomic_exchange(&g.ticket_eye[ticket % 64], 0) - 1; }
                   g.src_order[s]=stereo?++g.capture_order:g.ticket_order[ticket%64];   /* a native pair is encoded at its place in the replay order, before its frame's present */
     }   // B1: the eye it was rendered for, -1 not known
@@ -1048,12 +1274,20 @@ static int setup_gpu(void) {
         "vertex O vr_vs(uint i [[vertex_id]], constant U &u [[buffer(0)]]) {\n"
         "  float2 t = float2(i & 1, i >> 1);\n"   // 0 (0,0) 1 (1,0) 2 (0,1) 3 (1,1): triangle strip, top-left first
         "  float3 w = u.c.xyz + (t.x - 0.5) * u.r.xyz + (0.5 - t.y) * u.u.xyz;\n"
-        "  O o; o.pos = u.m * float4(w, 1.0); o.uv = t * u.uvs.xy; return o; }\n"
+        "  O o; o.pos = u.m * float4(w, 1.0); o.uv = t * u.uvs.xy + u.uvs.zw; return o; }\n"
         "fragment float4 vr_fs(O i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
         "  return float4(t.sample(s, i.uv).rgb, 1.0); }\n"
         "fragment float4 vr_fs_linear(O i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
         "  float3 c = max(t.sample(s, i.uv).rgb, float3(0));\n"
-        "  return float4(select(1.055 * pow(c, float3(1.0 / 2.4)) - 0.055, 12.92 * c, c <= 0.0031308), 1); }\n";
+        "  return float4(select(1.055 * pow(c, float3(1.0 / 2.4)) - 0.055, 12.92 * c, c <= 0.0031308), 1); }\n"
+        /* a screen curved around the viewer: c = its circle's centre, c.w the radius, r = its right axis, r.w the half angle */
+        "vertex O vr_vs_arc(uint i [[vertex_id]], constant U &u [[buffer(0)]]) {\n"
+        "  float2 t = float2(float(i >> 1) / 48.0, float(i & 1));\n"
+        "  float a = (t.x - 0.5) * 2.0 * u.r.w; float3 up = normalize(u.u.xyz), fw = cross(up, u.r.xyz);\n"
+        "  float3 w = u.c.xyz + u.c.w * (sin(a) * u.r.xyz + cos(a) * fw) + (0.5 - t.y) * u.u.xyz;\n"
+        "  O o; o.pos = u.m * float4(w, 1.0); o.uv = t * u.uvs.xy + u.uvs.zw; return o; }\n"
+        "fragment float4 vr_fs_hud(O i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+        "  float4 c = t.sample(s, i.uv); return float4(c.rgb * c.a, c.a); }\n";
     id<MTLLibrary> lib = [g.dev newLibraryWithSource:@(msl) options:[MTLCompileOptions new] error:&e];
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"vr_vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"vr_fs"];
@@ -1061,6 +1295,14 @@ static int setup_gpu(void) {
     g.ps = lib ? [g.dev newRenderPipelineStateWithDescriptor:pd error:&e] : nil;
     pd.fragmentFunction = [lib newFunctionWithName:@"vr_fs_linear"];
     g.ps_linear = lib ? [g.dev newRenderPipelineStateWithDescriptor:pd error:&e] : nil;
+    pd.fragmentFunction = [lib newFunctionWithName:@"vr_fs_hud"];
+    pd.colorAttachments[0].blendingEnabled = YES;   /* the game's HUD over the world (premultiplied) */
+    pd.colorAttachments[0].sourceRGBBlendFactor = pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationRGBBlendFactor = pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    g.ps_hud = lib ? [g.dev newRenderPipelineStateWithDescriptor:pd error:&e] : nil;
+    pd.colorAttachments[0].blendingEnabled = NO;
+    pd.vertexFunction = [lib newFunctionWithName:@"vr_vs_arc"]; pd.fragmentFunction = [lib newFunctionWithName:@"vr_fs"];
+    g.ps_arc = lib ? [g.dev newRenderPipelineStateWithDescriptor:pd error:&e] : nil;
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
     sd.mipFilter = MTLSamplerMipFilterLinear; sd.maxAnisotropy = 8;
     sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -1140,6 +1382,12 @@ static id<MTLTexture> hud_update(void) {   // VR thread, between frames (the GPU
     if (!hud_snapshot(HUD_FPS, l0, sizeof l0, &hl) || !fps_overlay_line_pixel_font(l0)) {
         int f = fps_overlay_value(); if (f >= 0) snprintf(l0, sizeof l0, "FPS %d", f); else snprintf(l0, sizeof l0, "FPS --");
     }
+#ifdef TOTK_GAME_V143
+    /* Which way the stereo is made now, in front of the frame rate (user 2026-11-22: "fps 面板显示 u变化的 方式名称 让我知道
+       按u之后 现在是什么方式"; key U, runtime/input.c). Added after the pixel-font test above: the line goes to the system font. */
+    { extern int mtl_stereo_project(void); char t[sizeof l0];
+      snprintf(t, sizeof t, "%s  %s", vr_dstereo() ? "深度重投影" : mtl_stereo_project() ? "每眼重画" : "单画面", l0); memcpy(l0, t, sizeof l0); }
+#endif
     /* What the Quest reports it showed (user 2026-10-30: "quest里 vr 还是显示72帧 为什么？": this line was the frames the
        Mac handed to the streamer, not what the headset showed); the frames sent after it. */
     const int sent = dt > 0 ? (int)((frames - g.hud_frames) / dt + 0.5) : 0; float qs, ql;
@@ -1270,6 +1518,19 @@ static void zoom_fov(const float fov[4], float z, float out[4]) {
    to the eye it was rendered for (the hook moved the camera there by half the IPD, vr_camera.h eye_half), so the
    picture sits exactly where that eye saw it from. Sets g.center / right / up, which the HUD and the panel follow. */
 static void place_picture(id<MTLTexture> pic, uint32_t used, int pic_eye, float half) {
+#if !defined(GAME_BOTW) && !defined(TOTK_GAME_V143)
+    /* Head look without a native eye path (Ocarina of Time, the older TotK versions): a world picture goes where the
+       head looked when it was rendered (its matched pose), so it stays put in the world while the head turns. 9fe3fdc1
+       (2026-11-06) left only the room's big screen here, made for TotK 1.4.3's native path: with OOT's head look the
+       picture stayed fixed in the room and turned out of view (vr01, 2026-11-22: the stand-in headset turning 20 degrees
+       a second saw a sliver at 40 s and black at 60 s). Pictures with no matched pose (title, loading) keep the screen. */
+    if (pic && used && g_vr_headlook) {
+        vr_pose p = g.hl_pose[used % 64];
+        if (pic_eye >= 0 && half > 0) { const float ex[3] = { pic_eye ? half : -half, 0, 0 }; float o[3]; qrot(p.q, ex, o); for (int k = 0; k < 3; k++) p.p[k] += o[k]; }
+        headlook_place(&p, (double)pic.width / pic.height);
+        return;
+    }
+#endif
     (void)used;(void)pic_eye;(void)half;
     memcpy(g.center,g.menu_center,sizeof g.center);memcpy(g.right,g.menu_right,sizeof g.right);memcpy(g.up,g.menu_up,sizeof g.up);
     if(pic && pic.width && pic.height){
@@ -1292,12 +1553,59 @@ static void place_native_picture(const vr_pose *eye, const float fov[4], const f
 static void draw_picture(id<MTLRenderCommandEncoder> e, const quad_u *u, id<MTLTexture> pic) {
     /* Labo's canvas is linear R11G11B10F. Its original window attachment is
        sRGB, whereas the streamer's BGRA IOSurface stores already encoded bytes. */
+#ifdef GAME_BOTW190
+    /* 1.9.0's canvas is RGB10A2 (keys02: format 90) and also linear: its lens pass writes it to an sRGB window image. */
+    const int linear = pic.pixelFormat == MTLPixelFormatRG11B10Float || pic.pixelFormat == MTLPixelFormatRGB10A2Unorm;
+#else
     const int linear = pic.pixelFormat == MTLPixelFormatRG11B10Float;
+#endif
     [e setRenderPipelineState:linear ? g.ps_linear : g.ps]; [e setVertexBytes:u length:sizeof *u atIndex:0];
     [e setFragmentTexture:pic atIndex:0]; [e setFragmentSamplerState:g.smp atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     if (linear) [e setRenderPipelineState:g.ps]; /* The host HUD and settings panel already contain encoded colours. */
 }
+#ifdef GAME_OOT
+#include "../runtime/oot_vr_hud.h"
+/* The game's HUD on its panel (oot_vr_hud.h), over the picture of this eye. */
+static oot_hud_state g_hud_panel; static uint64_t g_hud_at;
+static float g_hud_yaw;
+static void oot_hud_update(const vr_pose *head) {   /* VR thread, once per headset frame */
+    const float nz[3] = { 0, 0, -1 }; float f[3]; qrot(head->q, nz, f);
+    const uint64_t t = now_ns(); const float dt = g_hud_at ? (float)((t - g_hud_at) / 1e9) : 0; g_hud_at = t;
+    if (f[0] * f[0] + f[2] * f[2] > 1e-4f) g_hud_yaw = oot_hud_follow(&g_hud_panel, oot_hud_heading(f), dt);
+}
+static void oot_hud_draw(id<MTLRenderCommandEncoder> e, const float m[16], const float eye_head[3], id<MTLTexture> hud) {
+    if (!hud || !g.ps_hud) return;
+    const oot_hud_quad q = oot_hud_place(eye_head, g_hud_yaw);
+    quad_u u; memcpy(u.m, m, sizeof u.m);
+    memcpy(u.c, q.center, 12); memcpy(u.r, q.right, 12); memcpy(u.u, q.up, 12); u.c[3] = u.r[3] = u.u[3] = 0;
+    oot_hud_band((float)hud.width, (float)hud.height, u.uvs);
+    [e setRenderPipelineState:g.ps_hud]; [e setVertexBytes:&u length:sizeof u atIndex:0];
+    [e setFragmentTexture:hud atIndex:0]; [e setFragmentSamplerState:g.smp atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e setRenderPipelineState:g.ps];
+}
+static id<MTLTexture> g_oot_hud_tex;   /* this headset frame's HUD layer, nil without one */
+/* A picture with no head pose of its own (title, loading, menus, the big screen): the whole canvas on a screen curved around the
+   viewer, 3 m away (oot_arc_size), where place_screen put it. */
+static int oot_arc_draw(id<MTLRenderCommandEncoder> e, const float m[16], id<MTLTexture> pic) {
+    if (!g.ps_arc || !pic || pic.pixelFormat == MTLPixelFormatRG11B10Float) return 0;
+    const float rl = sqrtf(vr_dot3(g.menu_right, g.menu_right)); if (rl < 1e-3f) return 0;
+    const float R = OOT_ARC_RADIUS_M;
+    float half, height; oot_arc_size((float)pic.width, (float)pic.height, &half, &height);
+    const float x[3] = { g.menu_right[0] / rl, g.menu_right[1] / rl, g.menu_right[2] / rl }, fw[3] = { x[2], 0, -x[0] };
+    const float dist = 2.0f;   /* place_screen's distance: back to the viewer */
+    quad_u u; memcpy(u.m, m, sizeof u.m);
+    for (int i = 0; i < 3; i++) { u.c[i] = g.menu_center[i] - fw[i] * dist; u.r[i] = x[i]; u.u[i] = i == 1 ? height : 0; }
+    u.c[3] = R; u.r[3] = half; u.u[3] = 0;
+    u.uvs[0] = u.uvs[1] = 1; u.uvs[2] = u.uvs[3] = 0;
+    [e setRenderPipelineState:g.ps_arc]; [e setVertexBytes:&u length:sizeof u atIndex:0];
+    [e setFragmentTexture:pic atIndex:0]; [e setFragmentSamplerState:g.smp atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:98];
+    [e setRenderPipelineState:g.ps];
+    return 1;
+}
+#endif
 #if !defined(GAME_BOTW) && !defined(TOTK_GAME_V143)
 static void mac_view_encode(id<MTLCommandBuffer> cb, id<MTLTexture> target, const vr_pose *pose, const vr_views *v, id<MTLTexture> __strong *pics, const uint32_t useds[2], const int peye[2], float half, id<MTLTexture> hud, const float native_fov[2][4], const float delta[2][9]) {
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1318,6 +1626,9 @@ static void mac_view_encode(id<MTLCommandBuffer> cb, id<MTLTexture> target, cons
         u.uvs[0] = u.uvs[1] = 1; u.uvs[2] = u.uvs[3] = 0;
         [e setViewport:(MTLViewport){ eye * g_mac_w, 0, g_mac_w, g_mac_h, 0, 1 }];
         draw_picture(e, &u, pics[eye]);
+#ifdef GAME_OOT
+        oot_hud_draw(e, u.m, p, g_oot_hud_tex);
+#endif
         if (hud && hud_quad(&u)) {
             [e setVertexBytes:&u length:sizeof u atIndex:0];
             [e setFragmentTexture:hud atIndex:0];
@@ -1355,7 +1666,7 @@ static int render_frame(const vr_pose *head, const vr_views *v, uint64_t frame) 
 #else
     const int ipd_ok = v->ipd > 0.03f && v->ipd < 0.09f;
     const int afr = g_vr_headlook && vr_afr() && ipd_ok;
-    const float half = afr ? v->ipd / 2 * vr_ipd_pct() / 100.0f : 0;   // the eye distance the VR page sets (30..200%)
+    float half = afr ? v->ipd / 2 * vr_ipd_pct() / 100.0f : 0;   // the eye distance the VR page sets (30..200%); depth stereo sets it below
     if (g_vr_headlook) { uint32_t hb; memcpy(&hb, &half, 4); __atomic_store_n((uint32_t *)(void *)&g_vr_headlook->eye_half, hb, __ATOMIC_RELAXED); }   // read by the hook on the game's thread
     int own = afr;
 #endif
@@ -1383,6 +1694,13 @@ static int render_frame(const vr_pose *head, const vr_views *v, uint64_t frame) 
         pics[k] = t >= 0 ? (stereo ? g.src_views[t][k] : g.src[t]) : nil;
         useds[k] = t >= 0 ? g.src_used[t] : 0; peye[k] = stereo ? k : t >= 0 ? g.src_eye[t] : -1;
     }
+#if defined(GAME_OOT) || defined(TOTK_GAME_V143)
+    /* depth stereo: the picture's depth copy and its sequence (its eye pictures are made once per sequence) */
+    const uint32_t ds_ref = s >= 0 && !stereo && !own ? g.src_dref[s] : 0; const uint64_t ds_seq = s >= 0 ? g.seq[s] : 0;
+#endif
+#ifdef TOTK_GAME_V143
+    const int ds_world = s >= 0 && !stereo && g.src_both[s];   // one world picture whose rays cover both eyes
+#endif
 #ifdef TOTK_GAME_V143
     if(!stereo&&s>=0&&g.src_both[s]){   /* one world picture for both eyes: each eye looks it up by its own rays */
         world=1;oriented=1;
@@ -1443,6 +1761,39 @@ static int render_frame(const vr_pose *head, const vr_views *v, uint64_t frame) 
     int pw = 0, ph = 0; id<MTLTexture> panel = panel_update(&pw, &ph);
     vr_view_submit vs[2];
     id<MTLCommandBuffer> cb = [g.q commandBuffer];
+#ifdef GAME_OOT
+    /* The HUD leaves the picture before the stereo warp, so it is not bent over the world's depth. */
+    g_oot_hud_tex = nil; oot_hud_update(head);
+    if (!own && s >= 0 && pics[0] && g.src_scene[s]) {
+        id<MTLTexture> sc = nil, ui = nil;
+        if (vr_ui_split(cb, pics[0], ds_seq, g.src_scene[s], &sc, &ui)) { pics[0] = pics[1] = sc; g_oot_hud_tex = ui; }
+    }
+    /* Depth stereo (vr_depth_stereo.h): a world picture rendered with a head pose (useds) becomes a left and a right
+       eye's picture, made from the scene depth of its frame; each is placed straight ahead of its eye as it was when
+       the frame was rendered (place_picture with the eye and half the eye distance). Without its depth (title, menus,
+       a copy overwritten) the one picture stays for both eyes; vr_ds_stats counts why. */
+    if (!own && s >= 0 && pics[0] && useds[0] && g.fov_on > 0 && ipd_ok) {
+        id<MTLTexture> eyes[2] = { nil, nil }; const float h = v->ipd / 2 * vr_ipd_pct() / 100.0f;
+        /* The view fills the whole picture, squeezed across: the shift is in its pixels across (run pj01: 658.6 px of focal
+           length, not the 412.6 of its height), over the picture's full width. */
+        const float W = (float)pics[0].width, H = (float)pics[0].height;
+        /* in first person the eyes are as far apart as the player's are at Link's scale; the planes stay at the real eyes */
+        const float warp = h * (runtime_oot_vr_fp_active && runtime_oot_vr_fp_active() ? vr_oot_world_scale() : 1);
+        if (vr_ds_eyes(cb, pics[0], ds_seq, ds_ref, vr_squeezed_tan_y(W, H, g.fov_tanh, g.fov_aspect), W / H, warp, eyes)) { pics[0] = eyes[0]; pics[1] = eyes[1]; peye[0] = 0; peye[1] = 1; half = h; }
+    }
+#elif defined(TOTK_GAME_V143)
+    /* Depth stereo on TotK 1.4.3's one world picture: its 3D fills the whole picture over rays that are not centred, so
+       the focal length is the width over the span of tangents, passed as vr_ds_eyes' height-based tangent and ratio.
+       place_native_picture puts the plane relative to each eye: what has no disparity is at infinity, as the warp means. */
+    if (ds_world && pics[0] && v->ipd > 0.03f && v->ipd < 0.09f) {
+        const float span = tanf(native_fov[0][1]) - tanf(native_fov[0][0]);
+        if (span > 0.1f) {
+            const float W = (float)pics[0].width, H = (float)pics[0].height, fx = W / span, h = v->ipd / 2 * vr_ipd_pct() / 100.0f;
+            id<MTLTexture> eyes[2] = { nil, nil };
+            if (vr_ds_eyes(cb, pics[0], ds_seq, ds_ref, H / (2 * fx), W / H, h, eyes)) { pics[0] = eyes[0]; pics[1] = eyes[1]; }
+        }
+    }
+#endif
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = g.img[im]; rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0.02, 0.02, 0.025, 1); rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -1462,7 +1813,13 @@ static int render_frame(const vr_pose *head, const vr_views *v, uint64_t frame) 
         memcpy(u.c, g.center, 12); memcpy(u.r, g.right, 12); memcpy(u.u, g.up, 12); u.c[3] = u.r[3] = u.u[3] = 0;
         u.uvs[0] = u.uvs[1] = 1; u.uvs[2] = u.uvs[3] = 0;
         [e setViewport:(MTLViewport){ eye * g.eye_w, 0, g.eye_w, g.eye_h, 0, 1 }];
+#ifdef GAME_OOT
+        if (useds[eye] || !oot_arc_draw(e, u.m, pics[eye]))
+#endif
         draw_picture(e, &u, pics[eye]);
+#ifdef GAME_OOT
+        oot_hud_draw(e, u.m, x->pose.p, g_oot_hud_tex);
+#endif
         if (hud && hud_quad(&u)) {
             [e setVertexBytes:&u length:sizeof u atIndex:0];
             [e setFragmentTexture:hud atIndex:0];
@@ -1589,6 +1946,9 @@ static void streamer_start_locked(void) {
 #endif
 #else
     snprintf(res, sizeof res, "%dx%d", g_res_w, g_res_h);
+#ifdef GAME_OOT
+    setenv("BASALT_CODEC","hevc",0);   /* Ocarina of Time: the video is the VR page's size (user 2026-11-23: "不要固定 和 输出分辨率一样"), in HEVC */
+#endif
 #endif
     snprintf(mbps, sizeof mbps, "%d", mb && atoi(mb) > 0 && atoi(mb) <= 500 ? atoi(mb) : 150);
     snprintf(log, sizeof log, "%s.streamer.log", ctl);
@@ -1647,6 +2007,9 @@ int vr_set_resolution(int w, int h) {   // the settings panel (main thread)
         VLOG("VR render resolution %dx%d requested immediately; stream fixed at %dx%d",w,h,VR_STREAM_EYE_WIDTH,VR_STREAM_EYE_HEIGHT);
 #else
         VLOG("VR resolution %dx%d per eye: restarting the streamer", w, h);
+#ifdef GAME_OOT
+        { extern void runtime_oot_vr_canvas(unsigned, unsigned); if (g.fov_on > 0) runtime_oot_vr_canvas((unsigned)w, (unsigned)h); }   // the game renders at it too
+#endif
         streamer_stop_locked(); streamer_start_locked();   // the VR thread sees the teardown and reconnects
 #endif
     }
@@ -1822,10 +2185,13 @@ static void start_thread(id<MTLDevice> dev) {   // present thread, once
 
 void vr_stats(char *out, size_t n) {
     char l[160]; vr_link_stats(l, sizeof l);
-    float qs, ql; char q[1200];   // what the Quest reports it showed (vr_link_headset), and the game camera's view
+    float qs, ql; char q[1600];   // what the Quest reports it showed (vr_link_headset), and the game camera's view
     if (!vr_link_headset(&qs, &ql)) snprintf(q, sizeof q, "the Quest reports nothing (older streamer, or not connected)");
     else if (qs > 0) snprintf(q, sizeof q, "the Quest shows %.0f fps, %.0f ms", qs, ql);
     else snprintf(q, sizeof q, "【红】the Quest shows no picture");
+    /* VR's own GPU memory (its residency set: the eye images, the HUD, the depth and stereo copies) is not in the
+       game's residency breakdown; reported here so that the two add up (2026-11-24). */
+    if (g.rs) { size_t k = strlen(q); snprintf(q + k, sizeof q - k, "; VR's own GPU memory %llu MB in %lu allocations", (unsigned long long)(g.rs.allocatedSize >> 20), (unsigned long)g.rs.allAllocations.count); }
     extern _Atomic uint64_t g_vr_native_masks_removed,g_vr_native_output_draws,g_vr_native_output_repeats;
     extern _Atomic uint64_t g_vr_ui_layout_draws,g_vr_ui_text_draws,g_vr_ui_text_missing,g_vr_ui_ray_bindings,g_vr_ui_ray_missing;
 #ifdef TOTK_GAME_V143
@@ -1866,6 +2232,9 @@ void vr_stats(char *out, size_t n) {
           snprintf(q + k, sizeof q - k, "; alternating eyes %s: %llu headset frames with each eye's own picture, %llu with one", vr_afr() ? "on" : "off", ap, am);
 #endif
       } }
+#if defined(GAME_OOT) || defined(TOTK_GAME_V143)
+    { char ds[320]; vr_ds_stats(ds, sizeof ds); size_t k = strlen(q); snprintf(q + k, sizeof q - k, "; %s", ds); }
+#endif
 #ifndef GAME_BOTW
     { const int sd = atomic_exchange(&g_spring_dev_mm, 0);
       if (sd) { size_t k = strlen(q); snprintf(q + k, sizeof q - k, "; the head's spring (%d ms) kept the camera at most %.1f cm off the head bone's eyes", vr_eye_spring_ms(), sd / 10.0); } }

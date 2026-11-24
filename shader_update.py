@@ -61,11 +61,27 @@ def download(game, folder):
     if game not in LISTS:
         raise RuntimeError(f'no shared shader list for {game}')
     out = Path(folder) / f'{game}-shader_list.tsv'
+    # a host that cannot be reached (GitHub from China) fails in seconds, not after the whole 300 s
     r = subprocess.run(['/usr/bin/curl', '--fail', '--silent', '--show-error', '--location', '--compressed',
+                        '--connect-timeout', '15', '--speed-limit', '1024', '--speed-time', '30',
                         '--max-time', '300', '-o', str(out), f'{RAW}/{LISTS[game]}'], capture_output=True, text=True)
     if r.returncode or not out.is_file() or not out.stat().st_size:
         raise RuntimeError(f'could not download the shader list from GitHub: {(r.stderr or "empty file").strip()}')
     return out
+
+
+def newest(game, folder):
+    """(the list file, where it came from): the game's newest shared list on GitHub (download); in a released Launcher
+    (its offline store, tools/deps/offline.py: no network needed, user 2026-11-20) or when the download fails, the list
+    this code carries, which is the one the Launcher came with."""
+    own = REPO / LISTS[game]
+    from tools.deps.offline import store
+    if store() is not None:
+        return own, 'the list this Launcher carries'
+    try:
+        return download(game, folder), 'the newest on GitHub'
+    except RuntimeError as e:
+        return own, f'this code\'s own list ({e})'
 
 
 def identity(app):
@@ -203,8 +219,10 @@ def update(app, listfile, work=None):
         ba.remove_tree(tmp)
     bundle_id = plistlib.loads((app / 'Contents/Info.plist').read_bytes()).get('CFBundleIdentifier') or ba.APPS[game][1]
     shaders = None if translate else ba.app_shader_bundle(app, version)
-    if shaders:
-        ba.clone_app_except(app, tmp, shaders)
+    pipes = ba.app_pipeline_bundle(app, version)   # its pipeline archive (mac_pipelines places it again below)
+    skips = [b for b in (shaders, pipes) if b]
+    if skips:
+        ba.clone_app_except(app, tmp, skips)
     else:
         ba.copy_tree(app, tmp)
     replaced = []
@@ -214,9 +232,11 @@ def update(app, listfile, work=None):
             ur.replace_seed(tree, tmp, version, game, logs, bundle_id)
         ba.run([sys.executable, SCRIPTS / 'shader_list.py', 'resolve', new_res / 'build/shader-seed', listfile,
                 new_res / 'build/pso_manifest.tsv', new_res / 'build/pso_title.tsv'], logs / 'shader-list-resolve.log')
-        ba.mac_pipelines(tree, new_res, version, logs)
+        ba.mac_pipelines(tree, new_res, version, logs, installed=app)
         if shaders:
             ba.shader_signature_only(tmp, shaders)
+        if pipes and (tmp / 'Contents/Helpers' / pipes.name).is_symlink():   # the tool made none this time: the installed one stays
+            ba.shader_signature_only(tmp, pipes)
         ba.sign_app(tmp, logs)
         ba.wait_until_closed(app)
         ba.install_app(tmp, app, remove=replaced.append)
@@ -259,7 +279,7 @@ def main(argv):
     try:
         game, _ = identity(app)
         with tempfile.TemporaryDirectory() as tmp:
-            listfile = a.list or download(game, tmp)
+            listfile = a.list or newest(game, tmp)[0]
             result = check(app, listfile) if a.check else update(app, listfile, a.work)
     except Exception as e:   # the reason, in words, for the window and the terminal
         print(json.dumps({'ok': False, 'error': str(e)}) if a.json else f'error: {e}')

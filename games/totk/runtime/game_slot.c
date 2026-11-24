@@ -17,8 +17,9 @@
      preempted/<token>  written just before a holder is stopped for the user
      history.log        one line per acquire / start / preempt / exit
    The slot directory is TOTK_GAME_SLOT_DIR, else ~/Library/Application Support/MacNativeGames/TOTK/game-slot, the
-   folder the Tears of the Kingdom App's launcher passes (app/launcher.m), so a binary run directly, the scripts and the
-   App's game share one slot. Until 2026-11-11 the default was analysis/game-slot next to this binary's build/ directory. */
+   folder the Apps' launchers pass (app/launcher.m: Tears of the Kingdom's and the other games games/totk builds, and
+   Ocarina of Time's), so a binary run directly, the scripts and the Apps' games share one slot: one of these games at a
+   time on the Mac. Until 2026-11-11 the default was analysis/game-slot next to this binary's build/ directory. */
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE || defined(__ANDROID__)
 #include "runtime.h"
